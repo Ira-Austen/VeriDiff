@@ -252,19 +252,33 @@ jobs:
           retention-days: 7
 
   airgapped-retest:
-    name: Air-Gapped Retest with Portable MinerU (debian:10-slim)
+    name: Portable Bundle Retest with MinerU (${{ matrix.target }})
     if: needs.prepare.outputs.include_models == 'true'
     needs: [build-app, build-models]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-latest
+            os: windows
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            os: linux
     steps:
-      - name: Free runner SSD headroom
+      - name: Free Linux runner SSD headroom
+        if: matrix.os == 'linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
 
-      - name: Download Linux x86_64 app bundle
+      - name: Download app bundle (${{ matrix.target }})
         uses: actions/download-artifact@v4
         with:
-          name: release-app-linux-x86_64
+          name: release-app-${{ matrix.target }}
           path: downloaded
 
       - name: Download universal model bundles
@@ -273,25 +287,53 @@ jobs:
           name: release-model-bundles
           path: downloaded
 
-      - name: Verify SHA-256 and run --network none full MinerU OCR smoke
+      - name: Verify SHA-256 and run --network none MinerU OCR smoke on debian:10-slim (glibc 2.28)
+        if: matrix.os == 'linux'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           cd downloaded
-          sha256sum -c veridiff-*-linux-x86_64.tar.gz.sha256
+          sha256sum -c "veridiff-*-${TARGET}.tar.gz.sha256"
           sha256sum -c veridiff-models-basic-*.tar.gz.sha256
-          APP_TAR=$(ls veridiff-*-linux-x86_64.tar.gz)
+          APP_TAR=$(ls "veridiff-*-${TARGET}.tar.gz")
           MODEL_TAR=$(ls veridiff-models-basic-*.tar.gz)
           docker pull debian:10-slim
           docker run --rm --network none \
             -v "$(pwd):/pkg:ro" \
             debian:10-slim \
             bash -euo pipefail -c "
+              ldd --version | sed -n '1p'
               mkdir -p /tmp/run
               tar -xzf /pkg/${APP_TAR} -C /tmp/run
               tar -xzf /pkg/${MODEL_TAR} -C /tmp/run/veridiff
               cd /tmp/run/veridiff
               ./python/bin/python3.11 -m ci.offline_smoke --mineru
             "
+
+      - name: Verify SHA-256 and run unpacked portable MinerU OCR smoke on Windows
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location downloaded
+          $appZip = (Get-Item "veridiff-*-windows-x64.zip").Name
+          $modelZip = (Get-Item "veridiff-models-basic-*.zip").Name
+          foreach ($f in @($appZip, $modelZip)) {
+            $expected = ((Get-Content "$f.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
+            $actual = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA-256 mismatch for $f" }
+          }
+          $runRoot = Join-Path $env:RUNNER_TEMP "veridiff-portable-retest"
+          if (Test-Path $runRoot) { Remove-Item -Recurse -Force $runRoot }
+          Expand-Archive -Path $appZip -DestinationPath $runRoot -Force
+          Expand-Archive -Path $modelZip -DestinationPath (Join-Path $runRoot "veridiff") -Force
+          Push-Location (Join-Path $runRoot "veridiff")
+          try {
+            & .\python\python.exe -m ci.offline_smoke --mineru
+          } finally {
+            Pop-Location
+          }
 
   publish-release:
     name: Publish GitHub Release
