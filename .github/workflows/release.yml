@@ -33,12 +33,12 @@ jobs:
       include_models: ${{ steps.ver.outputs.include_models }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Run gitleaks secret scan
-        uses: gitleaks/gitleaks-action@cb7149a95971f0694f3a8858195296c2a0154032 # v2.3.9
+        uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -68,12 +68,12 @@ jobs:
           echo "include_models=${INCLUDE_MODELS}" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
 
@@ -83,7 +83,7 @@ jobs:
           pnpm --dir frontend run build
 
       - name: Upload frontend dist artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         with:
           name: release-frontend-dist
           path: frontend/dist
@@ -117,15 +117,15 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+        uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        uses: astral-sh/setup-uv@v5
         with:
           enable-cache: false
 
       - name: Download prebuilt frontend dist
-        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        uses: actions/download-artifact@v4
         with:
           name: release-frontend-dist
           path: frontend/dist
@@ -205,7 +205,7 @@ jobs:
           Get-Item "dist\$archive*" | Select-Object Name, Length
 
       - name: Upload app bundle artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         with:
           name: release-app-${{ matrix.target }}
           path: |
@@ -227,10 +227,10 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+        uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        uses: astral-sh/setup-uv@v5
         with:
           enable-cache: false
 
@@ -245,7 +245,7 @@ jobs:
           ls -lh dist/models/
 
       - name: Upload universal model bundles
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         with:
           name: release-model-bundles
           path: dist/models/veridiff-models-*
@@ -262,13 +262,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
 
       - name: Download Linux x86_64 app bundle
-        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        uses: actions/download-artifact@v4
         with:
           name: release-app-linux-x86_64
           path: downloaded
 
       - name: Download universal model bundles
-        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        uses: actions/download-artifact@v4
         with:
           name: release-model-bundles
           path: downloaded
@@ -306,7 +306,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
