@@ -1,0 +1,47 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+
+# Runtime, local data & private samples (never commit user data, secrets, models, or local DB)
+data/
+runtime/
+tests/data/
+models/mineru/
+models/semantic/
+models/layout/
+models/**/*.onnx
+models/**/*.gguf
+models/**/*.pth
+models/**/*.mnn
+models/**/*.bin
+models/**/*.safetensors
+!models/README.md
+!models/manifest.yaml
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Certificates & local secrets
+*.key
+*.pem
+*.crt
+*.p12
+config/lan.yaml
+.env
+.env.*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

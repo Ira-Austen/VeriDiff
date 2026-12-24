@@ -1,0 +1,30 @@
+schema_version: 1
+profile_id: contract_diff
+compare_mode: pair_diff
+quality_tier: strict_audit
+required_channels: [text, critical_fields, visual]
+docx:
+  selected_view: accepted
+  preserve_both_views: true
+ocr:
+  engine: mineru
+  enabled: true
+  reuse: exact_input_only
+  verify_regions: true
+matching:
+  decision_view: original
+  header_footer_channel: separate
+  detect_moves: true
+  diff_inside_moves: true
+  template_exclusion: false
+  high_frequency_policy: keep
+  min_match_chars: 5
+visual:
+  candidate_algorithm: pdq256_dihedral
+  pdq_distance_threshold: 16
+  verify_aligned_pages: true
+optional:
+  semantic: false
+  deep_table: false
+  layout: false
+  metadata: false

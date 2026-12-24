@@ -1,0 +1,209 @@
+name: VeriDiff Dual-Arch CI & Offline Retest
+
+on:
+  push:
+    branches: ["main", "**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret & Leak Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6834 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks secret scan
+        uses: gitleaks/gitleaks-action@cb7149a95971f0694f3a8858195296c2a0154032 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Guard against private data or cert artifacts in repo
+        run: |
+          if git ls-files | grep -E '\.(key|pem|p12)$|^config/lan\.yaml$|^data/'; then
+            echo "ERROR: Private certificate, LAN config, or local data directory tracked in git!" >&2
+            exit 1
+          fi
+
+  dual-arch-regression:
+    name: Regression (${{ matrix.arch }})
+    needs: [build-frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6834 # v4.2.2
+
+      - name: Record runner hardware, ABI, and disk budget
+        run: |
+          uname -a
+          lscpu | head -n 20 || true
+          ldd --version | head -n 1
+          df -h
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync Python 3.11 dependencies
+        run: |
+          uv python install 3.11
+          uv sync --frozen --extra dev --managed-python --python 3.11
+
+      - name: Download prebuilt frontend dist artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Run lint and full regression suite
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MINERU_TELEMETRY_DISABLED: "1"
+        run: |
+          uv run --no-sync ruff check backend tests tools ci
+          uv run --no-sync pytest -v tests/
+          uv run --no-sync python -m ci.offline_smoke
+
+  build-frontend:
+    name: Build Offline Vue 3 Frontend
+    needs: [secret-scan]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6834 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Typecheck and build offline SPA bundle
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 3
+
+  package-offline:
+    name: Build Offline Bundle (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    needs: [dual-arch-regression, build-frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Free runner SSD headroom (14 GB guard per §7.4)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6834 # v4.2.2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        with:
+          enable-cache: false
+
+      - name: Download prebuilt frontend dist artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Build relocatable offline tarball
+        run: |
+          uv python install 3.11
+          mkdir -p dist/bundle/frontend
+          PYTHON_BIN=$(uv python find --managed-python --no-project 3.11)
+          PYTHON_ROOT=$(dirname "$(dirname "$(realpath "$PYTHON_BIN")")")
+          cp -a "$PYTHON_ROOT" dist/bundle/python
+          uv export --frozen --no-dev --no-emit-project -o dist/requirements.txt
+          uv pip install --python "$PYTHON_BIN" --require-hashes \
+            --target dist/bundle/python/lib/python3.11/site-packages -r dist/requirements.txt
+          cp -r backend config profiles contracts ci tools start.sh pyproject.toml dist/bundle/
+          mkdir -p dist/bundle/models
+          cp models/README.md dist/bundle/models/README.md
+          cp -r frontend/dist dist/bundle/frontend/dist
+          chmod +x dist/bundle/start.sh dist/bundle/tools/gen_lan_cert.sh
+          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          TAR_NAME="veridiff-${VERSION}-linux-${{ matrix.arch }}-offline.tar.gz"
+          tar -czf "dist/${TAR_NAME}" -C dist bundle
+          (cd dist && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          ls -lh dist/
+
+      - name: Upload offline bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: offline-bundle-${{ matrix.arch }}
+          path: dist/veridiff-*-offline.tar.gz*
+          retention-days: 7
+
+  retest-debian10-offline:
+    name: Air-Gapped Retest on debian:10-slim (${{ matrix.arch }})
+    needs: [package-offline]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Download offline bundle artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: offline-bundle-${{ matrix.arch }}
+          path: ./downloaded
+
+      - name: Verify SHA-256 and run --network none smoke test inside debian:10-slim (glibc 2.28)
+        run: |
+          cd downloaded
+          sha256sum -c *.sha256
+          TAR_FILE=$(ls veridiff-*-offline.tar.gz)
+          docker pull debian:10-slim
+          docker run --rm --network none \
+            -v "$(pwd):/pkg:ro" \
+            debian:10-slim \
+            bash -euo pipefail -c '
+              ldd --version | sed -n "1p"
+              mkdir -p /tmp/run && tar -xzf /pkg/'"${TAR_FILE}"' -C /tmp/run
+              cd /tmp/run/bundle
+              OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ./python/bin/python3.11 -m ci.offline_smoke
+          # 含本地 runtime/mineru-env 与 ONNX 模型包的正式候选包需改用 --mineru 执行全量断网复测
+            '

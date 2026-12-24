@@ -1,0 +1,30 @@
+schema_version: 1
+profile_id: archive_dedup
+compare_mode: all_to_all
+quality_tier: fast_similarity
+required_channels: [visual]
+docx:
+  selected_view: accepted
+  preserve_both_views: true
+ocr:
+  engine: mineru
+  enabled: false
+  reuse: exact_input_only
+  verify_regions: false
+matching:
+  decision_view: original
+  header_footer_channel: separate
+  detect_moves: false
+  diff_inside_moves: false
+  template_exclusion: false
+  high_frequency_policy: downweight
+  min_match_chars: 25
+visual:
+  candidate_algorithm: pdq256_dihedral
+  pdq_distance_threshold: 16
+  verify_aligned_pages: false
+optional:
+  semantic: false
+  deep_table: false
+  layout: false
+  metadata: false

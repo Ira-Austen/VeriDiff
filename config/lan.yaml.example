@@ -1,0 +1,28 @@
+# Controlled LAN HTTPS deployment configuration template (§7.1)
+# Copy to config/lan.yaml (ignored by git) and generate certs via ./tools/gen_lan_cert.sh <LAN_IP>
+server:
+  mode: "lan"
+  host: "192.168.10.25"
+  port: 8443
+  tls_cert_path: "./config/certs/server.crt"
+  tls_key_path: "./config/certs/server.key"
+  allow_insecure_lan_http: false
+  docs_enabled: false
+
+storage:
+  data_dir: "./data"
+  sqlite_busy_timeout_ms: 5000
+
+models:
+  root_dir: "./models"
+  mineru_model_dir: null
+  mineru_home_dir: null
+  mineru_env_dir: null
+  verify_manifest: true
+
+device:
+  mode: "auto"
+  small_backend: "auto"
+  intra_op_threads: 0
+  inter_op_threads: 1
+  worker_idle_timeout_sec: 300

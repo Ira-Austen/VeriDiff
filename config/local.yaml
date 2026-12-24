@@ -1,0 +1,44 @@
+# Local loopback deployment configuration (§7.1 & §7.2)
+server:
+  host: "127.0.0.1"
+  port: 8000
+  mode: "local"
+  docs_enabled: false
+
+storage:
+  data_dir: "./data"
+  sqlite_busy_timeout_ms: 5000
+
+resources:
+  steady_memory_budget_gb: 4.5
+  peak_memory_budget_gb: 5.5
+  base_service_gb: 0.8
+  reserve_gb: 0.45
+  measured_worker_cost_gb: 0.65
+  configured_worker_cap: 6
+  min_free_disk_gib: 2.0
+
+quotas:
+  max_single_file_bytes: 2147483648      # 2 GiB
+  max_batch_bytes: 10737418240           # 10 GiB
+  max_batch_physical_pages: 12000
+  max_batch_logical_units: 1000000
+  max_archive_unpacked_bytes: 21474836480 # 20 GiB
+  max_archive_entries: 20000
+  max_frame_pixels: 40000000             # 40 MP
+  unit_timeout_seconds: 120
+  chunk_size_bytes: 5242880              # 5 MiB
+
+models:
+  root_dir: "./models"
+  mineru_model_dir: null          # 自定义 MinerU 模型根目录；留空使用 ./models/mineru
+  mineru_home_dir: null           # MinerU 运行状态与校准缓存目录；留空使用 ./runtime/mineru-home
+  mineru_env_dir: null            # 独立 MinerU Python 环境目录；留空使用 ./runtime/mineru-env
+  verify_manifest: true           # 是否严格校验 ONNX 模型 SHA-256 清单
+
+device:
+  mode: "auto"                    # auto | cpu | gpu
+  small_backend: "auto"           # auto | onnx | torch
+  intra_op_threads: 0             # 0 = 按 CPU 核数与设备模式自动选择；正整数则强制固定
+  inter_op_threads: 1
+  worker_idle_timeout_sec: 300    # 常驻解析子进程空闲自动回收秒数（0 为单次短进程）

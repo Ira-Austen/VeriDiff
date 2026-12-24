@@ -1,0 +1,1440 @@
+openapi: 3.1.0
+info:
+  title: VeriDiff Offline Document Similarity & Diff API
+  version: 1.0.0-m0
+  description: |
+    Authoritative HTTP API contract for VeriDiff (Design Doc v1.7 §6.1).
+    All project-scoped resources require verified project authorization context.
+servers:
+  - url: http://127.0.0.1:8000
+    description: Local loopback service (default)
+tags:
+  - name: System
+  - name: Projects
+  - name: Uploads
+  - name: Jobs
+  - name: Results
+  - name: Reviews
+  - name: Exports
+  - name: Corpora
+  - name: Cleanups
+
+components:
+  securitySchemes:
+    SessionAuth:
+      type: apiKey
+      in: header
+      name: X-VeriDiff-Session
+
+  parameters:
+    ProjectId:
+      name: pid
+      in: path
+      required: true
+      schema:
+        type: string
+    FileId:
+      name: fid
+      in: path
+      required: true
+      schema:
+        type: string
+    UploadId:
+      name: upload_id
+      in: path
+      required: true
+      schema:
+        type: string
+    JobId:
+      name: jid
+      in: path
+      required: true
+      schema:
+        type: string
+    ResultId:
+      name: rid
+      in: path
+      required: true
+      schema:
+        type: string
+    PairId:
+      name: pair_id
+      in: path
+      required: true
+      schema:
+        type: string
+    EvidenceId:
+      name: eid
+      in: path
+      required: true
+      schema:
+        type: string
+    ExportId:
+      name: xid
+      in: path
+      required: true
+      schema:
+        type: string
+    CorpusId:
+      name: cid
+      in: path
+      required: true
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message, request_id, retryable]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+        retryable:
+          type: boolean
+        field_path:
+          type: [string, "null"]
+
+    Availability:
+      type: string
+      enum: [PRELIMINARY, FINAL]
+
+    Coverage:
+      type: string
+      enum: [COMPLETE, PARTIAL, NONE]
+
+    Outcome:
+      type: string
+      enum: [CHANGES_FOUND, NO_CHANGE_FOUND, MATCHES_FOUND, NO_MATCH_FOUND, INCONCLUSIVE]
+
+    ReviewStatus:
+      type: string
+      enum: [PENDING, CONFIRMED, IGNORED]
+
+    CompareMode:
+      type: string
+      enum: [all_to_all, one_to_many, pair_diff, folder_pair_diff, corpus_search]
+
+    QualityTier:
+      type: string
+      enum: [fast_similarity, strict_audit]
+
+    FileRole:
+      type: string
+      enum: [target, reference, exclude]
+
+    Channel:
+      type: string
+      enum: [text, header_footer, critical_fields, visual, semantic, table, metadata]
+
+    ExportFormat:
+      type: string
+      enum: [html, docx, redline_docx, json, csv]
+
+    CapabilitiesResponse:
+      type: object
+      required: [api_version, sqlite_version, formats, channels, profiles, limits]
+      properties:
+        api_version:
+          type: string
+        sqlite_version:
+          type: string
+        mineru:
+          type: object
+          properties:
+            available:
+              type: boolean
+            reason:
+              type: [string, "null"]
+        formats:
+          type: object
+          additionalProperties:
+            type: object
+            required: [available]
+            properties:
+              available:
+                type: boolean
+              reason:
+                type: [string, "null"]
+        channels:
+          type: object
+          additionalProperties:
+            type: object
+            required: [available]
+            properties:
+              available:
+                type: boolean
+              reason:
+                type: [string, "null"]
+        profiles:
+          type: array
+          items:
+            type: string
+        profile_channels:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        limits:
+          type: object
+
+    ProjectCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+        retention_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+
+    ProjectResponse:
+      type: object
+      required: [project_id, domain_id, name, retention_days, status, created_at]
+      properties:
+        project_id:
+          type: string
+        domain_id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        retention_days:
+          type: integer
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    ProfileSubmitRequest:
+      type: object
+      required: [yaml_text]
+      properties:
+        yaml_text:
+          type: string
+
+    MemberGrantRequest:
+      type: object
+      required: [capabilities]
+      properties:
+        capabilities:
+          type: array
+          items:
+            type: string
+            enum: [read, edit, execute, review, export, reveal_text, reveal_metadata, admin, cleanup]
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+
+    UploadCreateRequest:
+      type: object
+      required: [filename, total_bytes]
+      properties:
+        filename:
+          type: string
+        original_relpath:
+          type: string
+        role:
+          $ref: "#/components/schemas/FileRole"
+        folder_group:
+          type: [string, "null"]
+          enum: [old, new, null]
+        total_bytes:
+          type: integer
+          minimum: 0
+        chunk_size:
+          type: integer
+          minimum: 65536
+        expected_sha256:
+          type: [string, "null"]
+
+    FilePatchRequest:
+      type: object
+      properties:
+        role:
+          $ref: "#/components/schemas/FileRole"
+        folder_group:
+          type: [string, "null"]
+          enum: [old, new, null]
+        default_scope:
+          type: object
+
+    FolderCompareRules:
+      type: object
+      properties:
+        include_globs:
+          type: array
+          items: { type: string }
+        exclude_globs:
+          type: array
+          items: { type: string }
+        include_extensions:
+          type: array
+          items: { type: string }
+        exclude_extensions:
+          type: array
+          items: { type: string }
+        min_bytes:
+          type: [integer, "null"]
+        max_bytes:
+          type: [integer, "null"]
+        ignore_hidden_files:
+          type: boolean
+        case_insensitive_paths:
+          type: boolean
+        detect_cross_dir_moves:
+          type: boolean
+        detect_similar_renames:
+          type: boolean
+        rename_similarity_threshold:
+          type: number
+        auto_confirm_exact_moves:
+          type: boolean
+
+    PairingRequest:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [preview, confirm]
+        confirmed_pairs:
+          type: array
+          items:
+            type: object
+            required: [old_file_id, new_file_id]
+            properties:
+              old_file_id:
+                type: string
+              new_file_id:
+                type: string
+        rules:
+          $ref: "#/components/schemas/FolderCompareRules"
+
+    SyncManifestRequest:
+      type: object
+      properties:
+        direction:
+          type: string
+          enum: [mirror_old_to_new, mirror_new_to_old, audit_diff_only]
+        format:
+          type: string
+          enum: [json, csv, markdown]
+        confirmed_pairs:
+          type: array
+          items:
+            type: object
+            required: [old_file_id, new_file_id]
+            properties:
+              old_file_id:
+                type: string
+              new_file_id:
+                type: string
+        rules:
+          $ref: "#/components/schemas/FolderCompareRules"
+
+    JobInputSpec:
+      type: object
+      required: [project_file_id, role]
+      properties:
+        project_file_id:
+          type: string
+        role:
+          $ref: "#/components/schemas/FileRole"
+        scope:
+          type: object
+        selected_view:
+          type: string
+          enum: [default, original, accepted]
+
+    JobCreateRequest:
+      type: object
+      required: [compare_mode, profile_id, profile_version, inputs, required_channels]
+      properties:
+        compare_mode:
+          $ref: "#/components/schemas/CompareMode"
+        profile_id:
+          type: string
+        profile_version:
+          type: integer
+          minimum: 1
+        quality_tier:
+          $ref: "#/components/schemas/QualityTier"
+        inputs:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/JobInputSpec"
+        required_channels:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Channel"
+        pairing_version:
+          type: [integer, "null"]
+        corpus_version_id:
+          type: [string, "null"]
+        overrides:
+          type: object
+          properties:
+            ocr:
+              type: object
+              properties:
+                engine:
+                  type: string
+                  enum: [mineru]
+                  description: 统一使用本地 MinerU 解析 PDF、图片与 OFD，启用文本通道时必须开启 OCR
+
+    JobAcceptedResponse:
+      type: object
+      required: [job_id, status, run_epoch, queue_position, status_url]
+      properties:
+        job_id:
+          type: string
+        status:
+          type: string
+        run_epoch:
+          type: integer
+        queue_position:
+          type: integer
+        status_url:
+          type: string
+
+    GapItem:
+      type: object
+      required: [channel, reason]
+      properties:
+        input_id:
+          type: [string, "null"]
+        page:
+          type: [integer, "null"]
+        unit_id:
+          type: [string, "null"]
+        channel:
+          $ref: "#/components/schemas/Channel"
+        reason:
+          type: string
+        annotation_layout_page:
+          type: integer
+          minimum: 1
+          description: 同一输入所选页中，批注类别、数量和位置一致的最小物理页号。仅重复组提供。
+        annotation_match_page:
+          type: integer
+          minimum: 1
+          description: 同布局且全部框内开关批注的两幅画面均一致的最小物理页号。仅重复组提供，不改变待核状态。
+
+    AnchorItem:
+      type: object
+      required: [anchor_id, side, input_id, granularity]
+      properties:
+        anchor_id:
+          type: string
+        side:
+          type: string
+          enum: [A, B, SINGLE]
+        input_id:
+          type: string
+        extraction_id:
+          type: [string, "null"]
+        page:
+          type: [integer, "null"]
+        unit_index:
+          type: [integer, "null"]
+        char_start:
+          type: [integer, "null"]
+        char_end:
+          type: [integer, "null"]
+        utf16_start:
+          type: [integer, "null"]
+        utf16_end:
+          type: [integer, "null"]
+        granularity:
+          type: string
+          enum: [char, line, region, paragraph, cell, file]
+        polygon:
+          type: [array, "null"]
+          items:
+            type: array
+            items:
+              type: number
+        polygon_json:
+          type: [string, "null"]
+          description: 原页展示坐标系中的多边形顶点数组，按 JSON 字符串传输。
+        logical_path:
+          type: [string, "null"]
+          description: >-
+            MinerU 表格内的字段可附带 /cell/原页行/原页列/跨行数/跨列数，
+            可验证的续表另附 /logical/整表行/整表列/整表跨列数。行列从 1 开始。
+            granularity 为 region 时多边形仅代表原页区块。
+
+    EvidenceItem:
+      type: object
+      required: [evidence_id, event_id, channel, type, review_status, review_version, anchors]
+      properties:
+        evidence_id:
+          type: string
+        event_id:
+          type: string
+        parent_evidence_id:
+          type: [string, "null"]
+        channel:
+          $ref: "#/components/schemas/Channel"
+        type:
+          type: string
+        field:
+          type: [string, "null"]
+        old:
+          type: [string, "null"]
+        new:
+          type: [string, "null"]
+        confidence:
+          type: [number, "null"]
+        explanation:
+          type: string
+        review_status:
+          $ref: "#/components/schemas/ReviewStatus"
+        review_version:
+          type: integer
+        anchors:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnchorItem"
+
+    ResultSummaryResponse:
+      type: object
+      required:
+        - job_id
+        - result_id
+        - result_version
+        - availability
+        - coverage
+        - outcome
+        - selected_units
+        - fully_checked_units
+        - gaps
+        - unpaired_old
+        - unpaired_new
+        - pending_pairings
+        - metadata_clues
+      properties:
+        actual_backend:
+          type: object
+          description: 本次结果实际使用的解析引擎、档位和运行环境摘要
+        job_id:
+          type: string
+        result_id:
+          type: string
+        result_version:
+          type: integer
+        availability:
+          $ref: "#/components/schemas/Availability"
+        coverage:
+          $ref: "#/components/schemas/Coverage"
+        outcome:
+          $ref: "#/components/schemas/Outcome"
+        selected_units:
+          type: integer
+        fully_checked_units:
+          type: integer
+        gaps:
+          type: array
+          items:
+            $ref: "#/components/schemas/GapItem"
+        unpaired_old:
+          type: array
+          items:
+            type: object
+        unpaired_new:
+          type: array
+          items:
+            type: object
+        pending_pairings:
+          type: array
+          items:
+            type: object
+        metadata_clues:
+          type: array
+          items:
+            type: object
+
+    PairEvidenceResponse:
+      type: object
+      required:
+        - job_id
+        - result_id
+        - result_version
+        - pair_id
+        - availability
+        - coverage
+        - outcome
+        - selected_units
+        - fully_checked_units
+        - gaps
+        - evidence
+      properties:
+        job_id:
+          type: string
+        result_id:
+          type: string
+        result_version:
+          type: integer
+        pair_id:
+          type: string
+        availability:
+          $ref: "#/components/schemas/Availability"
+        coverage:
+          $ref: "#/components/schemas/Coverage"
+        outcome:
+          $ref: "#/components/schemas/Outcome"
+        selected_units:
+          type: integer
+        fully_checked_units:
+          type: integer
+        gaps:
+          type: array
+          items:
+            $ref: "#/components/schemas/GapItem"
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvidenceItem"
+        next_cursor:
+          type: [string, "null"]
+
+    ReviewPatchRequest:
+      type: object
+      required: [review_status]
+      properties:
+        review_status:
+          $ref: "#/components/schemas/ReviewStatus"
+        comment:
+          type: string
+
+    RecalculateRequest:
+      type: object
+      required: [config_diff]
+      properties:
+        dry_run:
+          type: boolean
+          default: false
+        config_diff:
+          type: object
+
+    ExportCreateRequest:
+      type: object
+      required: [format]
+      properties:
+        format:
+          $ref: "#/components/schemas/ExportFormat"
+        reveal_text:
+          type: boolean
+          default: true
+        reveal_metadata:
+          type: boolean
+          default: true
+        reveal_comments:
+          type: boolean
+          default: true
+        reveal_images:
+          type: boolean
+          default: true
+        filter:
+          type: object
+        redaction:
+          type: object
+
+    CorpusCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        retention_days:
+          type: integer
+          minimum: 1
+
+security:
+  - SessionAuth: []
+
+paths:
+  /api/v1/capabilities:
+    get:
+      tags: [System]
+      summary: Query available formats, channels, quotas, and SQLite/runtime versions
+      responses:
+        "200":
+          description: Capabilities payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CapabilitiesResponse"
+
+  /api/v1/profiles:
+    get:
+      tags: [System]
+      summary: List built-in declarative profile definitions and versions
+      responses:
+        "200":
+          description: Profile list
+
+  /api/v1/projects:
+    post:
+      tags: [Projects]
+      summary: Create an isolated project with its own authorization domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectCreateRequest"
+      responses:
+        "201":
+          description: Created project
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectResponse"
+
+  /api/v1/projects/{pid}/profiles:
+    post:
+      tags: [Projects]
+      summary: Validate and store a project-level YAML profile version
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfileSubmitRequest"
+      responses:
+        "201":
+          description: Saved profile version and config digest
+        "422":
+          description: Invalid profile YAML or rule violation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/projects/{pid}/members/{uid}:
+    put:
+      tags: [Projects]
+      summary: Grant or update member capabilities for a project
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - name: uid
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemberGrantRequest"
+      responses:
+        "200":
+          description: Membership updated
+    delete:
+      tags: [Projects]
+      summary: Immediately revoke project member access
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - name: uid
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Revoked
+
+  /api/v1/projects/{pid}/uploads:
+    post:
+      tags: [Uploads]
+      summary: Create a resumable chunked upload session
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadCreateRequest"
+      responses:
+        "201":
+          description: Upload session created
+        "413":
+          description: Quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/projects/{pid}/uploads/{upload_id}:
+    get:
+      tags: [Uploads]
+      summary: Query upload session status and missing chunks
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "200":
+          description: Upload session state
+
+  /api/v1/projects/{pid}/uploads/{upload_id}/chunks/{n}:
+    put:
+      tags: [Uploads]
+      summary: Idempotently upload chunk n with byte range and SHA-256 verification
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/UploadId"
+        - name: n
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Chunk persisted
+
+  /api/v1/projects/{pid}/uploads/{upload_id}/complete:
+    post:
+      tags: [Uploads]
+      summary: Verify complete file and issue an independent project_file_id
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "201":
+          description: Project file created with enumerable scope
+
+  /api/v1/projects/{pid}/files/{fid}:
+    patch:
+      tags: [Uploads]
+      summary: Update file role, folder group, or default scope
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/FileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FilePatchRequest"
+      responses:
+        "200":
+          description: Updated project file metadata
+    delete:
+      tags: [Uploads]
+      summary: Soft-delete an active project file without affecting frozen historical jobs
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/FileId"
+      responses:
+        "204":
+          description: Project file deleted
+
+  /api/v1/projects/{pid}/pairings:
+    post:
+      tags: [Uploads]
+      summary: Preview or confirm folder_pair_diff pairings with optional filter/move rules and bump pairing_version
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PairingRequest"
+      responses:
+        "200":
+          description: Pairing proposal or confirmed pairing_version
+
+  /api/v1/projects/{pid}/pairings/sync-manifest:
+    post:
+      tags: [Uploads]
+      summary: Export deterministic folder synchronization action manifest (JSON, CSV, or Markdown)
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncManifestRequest"
+      responses:
+        "200":
+          description: Sync action manifest stream or JSON payload
+
+  /api/v1/projects/{pid}/jobs:
+    get:
+      tags: [Jobs]
+      summary: List recent comparison jobs and frozen result summaries for a project
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 40
+      responses:
+        "200":
+          description: Project jobs list
+    post:
+      tags: [Jobs]
+      summary: Validate mode/capabilities, freeze snapshot, and enqueue comparison job
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobCreateRequest"
+      responses:
+        "202":
+          description: Job accepted and queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobAcceptedResponse"
+        "409":
+          description: Idempotency key conflict
+        "422":
+          description: Invalid scope or missing required capability
+        "429":
+          description: Rate or concurrency limit exceeded
+        "503":
+          description: Temporary resource pressure
+
+  /api/v1/projects/{pid}/jobs/{jid}:
+    get:
+      tags: [Jobs]
+      summary: Query job status, stage, coverage, errors, and available result_id
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Job status
+
+  /api/v1/projects/{pid}/jobs/{jid}/events:
+    get:
+      tags: [Jobs]
+      summary: Server-Sent Events stream with persistent monotonic event_seq and Last-Event-ID resume
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/JobId"
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/v1/projects/{pid}/jobs/{jid}/preview:
+    get:
+      tags: [Jobs]
+      summary: Retrieve discardable PRELIMINARY evidence tagged with run_epoch
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Preliminary preview
+
+  /api/v1/projects/{pid}/jobs/{jid}/cancel:
+    post:
+      tags: [Jobs]
+      summary: Invalidate active run_epoch and transition job to CANCELING/CANCELED
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "202":
+          description: Cancellation requested
+        "409":
+          description: Invalid state transition
+
+  /api/v1/projects/{pid}/jobs/{jid}/resume:
+    post:
+      tags: [Jobs]
+      summary: Revalidate snapshot/permissions, increment run_epoch, and requeue paused job
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "202":
+          description: Job resumed
+        "409":
+          description: Job is not in PAUSED state
+
+  /api/v1/projects/{pid}/results/{rid}/summary:
+    get:
+      tags: [Results]
+      summary: Result overview, coverage, metadata clues, and unpaired/pending folder pairing lists
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+      responses:
+        "200":
+          description: Frozen result summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResultSummaryResponse"
+
+  /api/v1/projects/{pid}/results/{rid}/matrix:
+    get:
+      tags: [Results]
+      summary: Paginated similarity/diff matrix with directional coverage and denominators
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Result matrix page
+
+  /api/v1/projects/{pid}/results/{rid}/pairs/{pair_id}/evidence:
+    get:
+      tags: [Results]
+      summary: Paginated pair evidence with anchors, gaps, and result version
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/PairId"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Pair evidence page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairEvidenceResponse"
+
+  /api/v1/projects/{pid}/results/{rid}/pairs/{pair_id}/document:
+    get:
+      tags: [Results]
+      summary: Retrieve ordered frozen text/visual units for Side A and Side B of a pair
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/PairId"
+      responses:
+        "200":
+          description: Side-by-side document units
+
+  /api/v1/projects/{pid}/results/{rid}/pairs/{pair_id}/tables:
+    get:
+      tags: [Results]
+      summary: Retrieve cell-level aligned table comparison grids (value and formula channels)
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/PairId"
+        - name: align_mode
+          in: query
+          schema:
+            type: string
+            enum: [auto, sequence, key]
+            default: auto
+        - name: key_col
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: Cell-level table comparison sheets and summary
+
+  /api/v1/projects/{pid}/results/{rid}/inputs/{input_id}/thumbnail:
+    get:
+      tags: [Results]
+      summary: Retrieve a lightweight PNG thumbnail for the first frozen visual unit of an input
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - name: input_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Lightweight thumbnail data URI
+
+  /api/v1/projects/{pid}/results/{rid}/inputs/{input_id}/units/{unit_index}/preview:
+    get:
+      tags: [Results]
+      summary: 获取核查时冻结的单元预览图或结构化文本
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - name: input_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: unit_index
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: view
+          in: query
+          description: 默认原图。ocr 按识别时隐藏的签章重绘。plain 仅在批注影响显示时可用，关闭整页批注以供对照，不改识别内容。
+          schema:
+            type: string
+            enum: [original, ocr, plain]
+            default: original
+      responses:
+        "409":
+          description: 签章批注与核查记录不一致。
+        "422":
+          description: 无对应底图或视图参数无效。
+        "200":
+          description: 单元预览。pdf_annotations 仅含批注类别和原页归一化矩形，历史结果缺少定位时返回空数组。
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  view:
+                    type: string
+                    enum: [original, ocr, plain]
+                  ocr_hidden_seals:
+                    type: integer
+                    minimum: 0
+                    description: 该页识别副本中设为隐藏的签名和图章批注数。
+                  seal_blocks:
+                    type: array
+                    description: MinerU 单独标出的印章区块，不计入正文或关键字段。旧结果返回空数组。
+                    items:
+                      type: object
+                      required: [text, bbox]
+                      properties:
+                        text:
+                          type: string
+                        bbox:
+                          type: [array, "null"]
+                          minItems: 4
+                          maxItems: 4
+                          items:
+                            type: number
+                  annotation_pixels_changed:
+                    type: [boolean, "null"]
+                    description: 150 DPI 开关整页批注后 RGB 是否有变化。无对照时为 null。
+                  pdf_annotations:
+                    type: array
+                    items:
+                      type: object
+                      required: [kind, bbox]
+                      properties:
+                        kind:
+                          type: string
+                          enum: [link, signature, form, stamp, annotation, unknown]
+                        bbox:
+                          description: 原页左上角为原点，按左、上、右、下排列。无法定位时为 null。
+                          type: [array, "null"]
+                          minItems: 4
+                          maxItems: 4
+                          items:
+                            type: number
+                            minimum: 0
+                            maximum: 1
+        "404":
+          description: 输入不存在或指定单元未绑定到该结果
+
+  /api/v1/projects/{pid}/results/{rid}/pairs/{pair_id}/visual:
+    get:
+      tags: [Results]
+      summary: 获取双侧已选页的像素差分叠图（同尺寸逐像素，跨尺寸自动仿射配准）
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/PairId"
+        - name: page_a
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: page_b
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 差分叠图、变化像素统计及跨尺寸配准质量指标（若触发仿射配准，附带对齐后的 B 侧预览图）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pair_id:
+                    type: string
+                  page_a:
+                    type: integer
+                  page_b:
+                    type: integer
+                  changed_pixels:
+                    type: integer
+                  total_pixels:
+                    type: integer
+                  changed_ratio:
+                    type: number
+                  overlay_data_uri:
+                    type: string
+                  aligned_b_data_uri:
+                    type: [string, "null"]
+                  registration:
+                    type: [object, "null"]
+                    properties:
+                      reliable:
+                        type: boolean
+                      method:
+                        type: string
+                        enum: [same_size_exact, affine_block_ncc, failed]
+                      reason:
+                        type: [string, "null"]
+                      affine_matrix:
+                        type: [array, "null"]
+                        items:
+                          type: array
+                          items:
+                            type: number
+                      inliers:
+                        type: integer
+                      total_blocks:
+                        type: integer
+                      reprojection_error_px:
+                        type: [number, "null"]
+                      overlap_ratio:
+                        type: number
+                      non_overlap_pixels:
+                        type: integer
+                      ncc_score:
+                        type: number
+        "404":
+          description: 配对不存在或指定单元未绑定到该结果
+        "422":
+          description: 缺少可用的原图，或两侧尺寸不同且跨介质仿射配准未通过安全门槛
+
+  /api/v1/projects/{pid}/results/{rid}/recalculate:
+    post:
+      tags: [Results]
+      summary: Estimate minimal recomputation (dry_run) or launch a derived job referencing parent result
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecalculateRequest"
+      responses:
+        "200":
+          description: Dry-run recomputation plan
+        "202":
+          description: Derived job queued
+
+  /api/v1/projects/{pid}/results/{rid}/evidence/{eid}/review:
+    patch:
+      tags: [Reviews]
+      summary: Append review judgment and comment with If-Match optimistic version lock
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/EvidenceId"
+        - name: If-Match
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewPatchRequest"
+      responses:
+        "200":
+          description: Review appended with incremented review_version
+        "412":
+          description: Precondition Failed (stale review_version)
+
+  /api/v1/projects/{pid}/results/{rid}/exports:
+    get:
+      tags: [Exports]
+      summary: List frozen offline exports generated for a result
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+      responses:
+        "200":
+          description: Export history list
+    post:
+      tags: [Exports]
+      summary: Freeze result + review cutoff + redaction settings and queue offline export
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ResultId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExportCreateRequest"
+      responses:
+        "202":
+          description: Export job queued
+        "422":
+          description: REDLINE_UNSUPPORTED or invalid export request
+
+  /api/v1/projects/{pid}/exports/{xid}:
+    get:
+      tags: [Exports]
+      summary: Query export generation status and manifest
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ExportId"
+      responses:
+        "200":
+          description: Export metadata
+
+  /api/v1/projects/{pid}/exports/{xid}/download:
+    get:
+      tags: [Exports]
+      summary: Re-authorize and download or preview generated report file
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/ExportId"
+        - name: inline
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Binary report stream
+
+  /api/v1/corpora:
+    post:
+      tags: [Corpora]
+      summary: Create an isolated historical corpus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CorpusCreateRequest"
+      responses:
+        "201":
+          description: Corpus created
+
+  /api/v1/corpora/{cid}/versions:
+    post:
+      tags: [Corpora]
+      summary: Publish an immutable frozen corpus version (requires source archive + corpus write auth)
+      parameters:
+        - $ref: "#/components/parameters/CorpusId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Frozen corpus version published
+    get:
+      tags: [Corpora]
+      summary: List authorized versions of a corpus
+      parameters:
+        - $ref: "#/components/parameters/CorpusId"
+      responses:
+        "200":
+          description: Corpus version list
+
+  /api/v1/projects/{pid}/cleanup-plan:
+    post:
+      tags: [Cleanups]
+      summary: Compute cleanup impact plan and issue plan_version
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      responses:
+        "200":
+          description: Cleanup impact plan
+
+  /api/v1/projects/{pid}:
+    delete:
+      tags: [Cleanups]
+      summary: Freeze permissions, revoke references per plan_version, and launch async cleanup
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - name: plan_version
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "202":
+          description: Cleanup task accepted
+
+  /api/v1/cleanups/{cleanup_id}:
+    get:
+      tags: [Cleanups]
+      summary: Read cleanup receipt (restricted to operators with audit permission)
+      parameters:
+        - name: cleanup_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cleanup receipt with 4-category counts

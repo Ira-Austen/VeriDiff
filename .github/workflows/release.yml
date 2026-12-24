@@ -1,0 +1,349 @@
+name: VeriDiff Release Packaging & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      include_models:
+        description: "Build & attach universal offline model bundles (basic + vlm)"
+        type: boolean
+        default: true
+      publish_release:
+        description: "Publish GitHub Release when triggered manually"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag for manual publish (e.g. v0.1.0; defaults to pyproject version)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Secret Scan, Version Check & Frontend Build
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      should_publish: ${{ steps.ver.outputs.should_publish }}
+      include_models: ${{ steps.ver.outputs.include_models }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks secret scan
+        uses: gitleaks/gitleaks-action@cb7149a95971f0694f3a8858195296c2a0154032 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve version and validate tag
+        id: ver
+        run: |
+          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" != "v${VERSION}" ]]; then
+              echo "ERROR: Tag ${TAG} does not match pyproject.toml version v${VERSION}" >&2
+              exit 1
+            fi
+            SHOULD_PUBLISH="true"
+            INCLUDE_MODELS="true"
+          else
+            TAG="${{ inputs.release_tag }}"
+            if [[ -z "${TAG}" ]]; then
+              TAG="v${VERSION}"
+            fi
+            SHOULD_PUBLISH="${{ inputs.publish_release }}"
+            INCLUDE_MODELS="${{ inputs.include_models }}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "include_models=${INCLUDE_MODELS}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Build offline Vue 3 frontend
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-frontend-dist
+          path: frontend/dist
+          retention-days: 3
+
+  build-app:
+    name: Build Portable App (${{ matrix.target }})
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-latest
+            os: windows
+            mineru_profile: directml
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+            mineru_profile: webgpu
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            os: linux
+            mineru_profile: cpu
+    steps:
+      - name: Free Linux runner SSD headroom
+        if: matrix.os == 'linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        with:
+          enable-cache: false
+
+      - name: Download prebuilt frontend dist
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: release-frontend-dist
+          path: frontend/dist
+
+      - name: Build portable Linux bundle (app + MinerU runtime)
+        if: matrix.os == 'linux'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          MINERU_PROFILE: ${{ matrix.mineru_profile }}
+        run: |
+          set -euo pipefail
+          uv python install 3.11
+          PYTHON_BIN=$(uv python find --managed-python --no-project 3.11)
+          PYTHON_ROOT=$(dirname "$(dirname "$(realpath "$PYTHON_BIN")")")
+          mkdir -p dist/veridiff/frontend dist/veridiff/models dist/veridiff/runtime
+          cp -a "$PYTHON_ROOT" dist/veridiff/python
+          uv export --frozen --no-dev --no-emit-project -o dist/requirements.txt
+          uv pip install --python "$PYTHON_BIN" --require-hashes \
+            --target dist/veridiff/python/lib/python3.11/site-packages -r dist/requirements.txt
+
+          cp -r backend config profiles contracts ci tools start.sh pyproject.toml README.md dist/veridiff/
+          cp models/README.md dist/veridiff/models/README.md
+          cp -r frontend/dist dist/veridiff/frontend/dist
+          chmod +x dist/veridiff/start.sh dist/veridiff/tools/gen_lan_cert.sh
+
+          # Build relocatable MinerU isolated runtime inside the bundle
+          ./dist/veridiff/python/bin/python3.11 -m tools.manage_models setup-env \
+            --portable --profile "$MINERU_PROFILE" --env-dir dist/veridiff/runtime/mineru-env
+
+          # Verify portable bundle boots cleanly
+          (cd dist/veridiff && ./python/bin/python3.11 -m ci.offline_smoke)
+
+          ARCHIVE="veridiff-${TAG}-${TARGET}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist veridiff
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh dist/"${ARCHIVE}"*
+
+      - name: Build portable Windows bundle (app + DirectML MinerU runtime)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          MINERU_PROFILE: ${{ matrix.mineru_profile }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv python install 3.11
+          $pyBin = (uv python find --managed-python --no-project 3.11).Trim()
+          $pyRoot = Split-Path -Parent (Resolve-Path $pyBin)
+          New-Item -ItemType Directory -Force -Path dist\veridiff\frontend, dist\veridiff\models, dist\veridiff\runtime | Out-Null
+          Copy-Item -Recurse -Force $pyRoot dist\veridiff\python
+          uv export --frozen --no-dev --no-emit-project -o dist\requirements.txt
+          uv pip install --python $pyBin --require-hashes `
+            --target dist\veridiff\python\Lib\site-packages -r dist\requirements.txt
+
+          foreach ($item in @('backend', 'config', 'profiles', 'contracts', 'ci', 'tools', 'start.bat', 'pyproject.toml', 'README.md')) {
+            Copy-Item -Recurse -Force $item dist\veridiff\
+          }
+          Copy-Item -Force models\README.md dist\veridiff\models\README.md
+          Copy-Item -Recurse -Force frontend\dist dist\veridiff\frontend\dist
+
+          & dist\veridiff\python\python.exe -m tools.manage_models setup-env `
+            --portable --profile $env:MINERU_PROFILE --env-dir dist\veridiff\runtime\mineru-env
+
+          Push-Location dist\veridiff
+          try {
+            & .\python\python.exe -m ci.offline_smoke
+          } finally {
+            Pop-Location
+          }
+
+          $archive = "veridiff-$($env:TAG)-$($env:TARGET).zip"
+          Compress-Archive -Path dist\veridiff -DestinationPath "dist\$archive" -CompressionLevel Optimal
+          $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -Encoding utf8NoBOM "dist\$archive.sha256"
+          Get-Item "dist\$archive*" | Select-Object Name, Length
+
+      - name: Upload app bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-app-${{ matrix.target }}
+          path: |
+            dist/veridiff-*.tar.gz
+            dist/veridiff-*.tar.gz.sha256
+            dist/veridiff-*.zip
+            dist/veridiff-*.zip.sha256
+          retention-days: 7
+
+  build-models:
+    name: Build Universal Offline Model Bundles
+    if: needs.prepare.outputs.include_models == 'true'
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner SSD headroom
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d275971372dc801d16 # v4.2.2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v5.4.2
+        with:
+          enable-cache: false
+
+      - name: Download & verify MinerU ONNX + VLM GGUF models
+        run: |
+          set -euo pipefail
+          uv python install 3.11
+          uv sync --frozen --no-dev --managed-python --python 3.11
+          uv run --no-sync python -m tools.manage_models setup-env --profile cpu
+          uv run --no-sync python -m tools.manage_models download --tier standard --small-backend onnx --source huggingface
+          uv run --no-sync python -m tools.manage_models export-bundle --bundle all --format both --output-dir dist/models
+          ls -lh dist/models/
+
+      - name: Upload universal model bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-model-bundles
+          path: dist/models/veridiff-models-*
+          retention-days: 7
+
+  airgapped-retest:
+    name: Air-Gapped Retest with Portable MinerU (debian:10-slim)
+    if: needs.prepare.outputs.include_models == 'true'
+    needs: [build-app, build-models]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner SSD headroom
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Download Linux x86_64 app bundle
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: release-app-linux-x86_64
+          path: downloaded
+
+      - name: Download universal model bundles
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          name: release-model-bundles
+          path: downloaded
+
+      - name: Verify SHA-256 and run --network none full MinerU OCR smoke
+        run: |
+          set -euo pipefail
+          cd downloaded
+          sha256sum -c veridiff-*-linux-x86_64.tar.gz.sha256
+          sha256sum -c veridiff-models-basic-*.tar.gz.sha256
+          APP_TAR=$(ls veridiff-*-linux-x86_64.tar.gz)
+          MODEL_TAR=$(ls veridiff-models-basic-*.tar.gz)
+          docker pull debian:10-slim
+          docker run --rm --network none \
+            -v "$(pwd):/pkg:ro" \
+            debian:10-slim \
+            bash -euo pipefail -c "
+              mkdir -p /tmp/run
+              tar -xzf /pkg/${APP_TAR} -C /tmp/run
+              tar -xzf /pkg/${MODEL_TAR} -C /tmp/run/veridiff
+              cd /tmp/run/veridiff
+              ./python/bin/python3.11 -m ci.offline_smoke --mineru
+            "
+
+  publish-release:
+    name: Publish GitHub Release
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.build-app.result == 'success' &&
+      (needs.build-models.result == 'success' || needs.build-models.result == 'skipped') &&
+      (needs.airgapped-retest.result == 'success' || needs.airgapped-retest.result == 'skipped') &&
+      needs.prepare.outputs.should_publish == 'true'
+    needs: [prepare, build-app, build-models, airgapped-retest]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@fa0a91b85d4f404e444500e005971372dc801d16 # v4.1.8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          ls -lh
+          cat > release-notes.md << 'EOF'
+          ## VeriDiff 离线解压即用包
+
+          ### 快速上手（解压即用）
+          1. **下载对应平台程序包**并解压至任意目录（如 `D:\VeriDiff\` 或 `/opt/veridiff/`）：
+             - Windows x64（含 DirectML 集显/独显加速）：`veridiff-*-windows-x64.zip`
+             - Linux x86_64（含 CPU / WebGPU）：`veridiff-*-linux-x86_64.tar.gz`
+             - Linux ARM64 / 麒麟（CPU）：`veridiff-*-linux-aarch64.tar.gz`
+          2. **下载跨平台模型包**并解压到程序根目录（使权重位于 `models/mineru/`，也可解压到任意磁盘并在 Web 界面顶部「模型路径与硬件加速设置」中指定路径）：
+             - 基础模型包（必需，解锁 `flash` / `basic`）：`veridiff-models-basic-mineru4.4.6.*`
+             - 本地离线 VLM 包（可选，解锁 `standard` / `advanced`）：`veridiff-models-vlm-mineru2.5.*`
+          3. **一键启动**：
+             - Windows：双击 `start.bat`
+             - Linux：执行 `./start.sh --local`
+             - 浏览器打开 `http://127.0.0.1:8000` 即可完全离线使用。
+
+          ### 后续升级
+          程序包不包含用户 `data/` 与 `models/mineru/` 权重；升级新版时仅需下载新平台程序包并复用原有 `models/` 与 `data/` 目录，无需重新下载模型。
+          EOF
+          gh release create "${TAG}" \
+            veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt \
+            --title "VeriDiff ${TAG}" \
+            --notes-file release-notes.md || \
+          gh release upload "${TAG}" \
+            veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt \
+            --clobber
