@@ -97,10 +97,10 @@ uv run --no-sync python -m tools.manage_models export-bundle --bundle all --form
 
 ### GitHub Releases 自动构建与解压即用
 
-- 推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 手动触发 [.github/workflows/release.yml](.github/workflows/release.yml) 会自动构建：
-  - 平台便携程序包（内置便携 Python + `runtime/mineru-env` + 预构建前端 + `start.bat`/`start.sh`）：`windows-x64`、`linux-x86_64`、`linux-aarch64`；
-  - 跨平台通用模型包：`veridiff-models-basic-mineru4.4.6.*` 与 `veridiff-models-vlm-mineru2.5.*`；
-  - 在 `debian:10-slim --network none` 下自动完成含 MinerU OCR 的断网实测后发布 Release 与 `SHA256SUMS.txt`。
+- 推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 手动触发 [.github/workflows/release.yml](.github/workflows/release.yml) 会自动完成：
+  - **独立长期模型 Release**（按 `mineru_manifest.json` 自动派生标签，如 `models-mineru-4.4.6`）：仅在首次或升级 MinerU 版本时下载并打包 `basic` + `vlm` 通用模型包，后续发版**秒级跳过模型下载**直接复用；
+  - **三端便携程序包**（内置便携 Python + `runtime/mineru-env` + 预构建前端 + `start.bat`/`start.sh`）：`windows-x64`、`linux-x86_64`、`linux-aarch64`；
+  - **三端解压断网复测**：Windows 解压实测 + Linux x86_64/ARM64 在 `debian:10-slim --network none` 下自动拉取 `basic` 模型包跑通 `ci.offline_smoke --mineru`，随后发布程序 Release 与 `SHA256SUMS.txt`。
 - 终端用户下载程序包与模型包解压至同一目录（或任意自定义模型目录），Windows 双击 `start.bat`、Linux 运行 `./start.sh --local` 即可离线使用；后续小版本升级只需替换程序包，复用原有 `models/` 与 `data/` 目录。
 
 ### 校验与复测

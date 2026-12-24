@@ -6,12 +6,12 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      include_models:
-        description: "Build & attach universal offline model bundles (basic + vlm)"
+      force_rebuild_models:
+        description: "Force re-downloading & rebuilding the permanent model Release even if already present"
         type: boolean
-        default: true
+        default: false
       publish_release:
-        description: "Publish GitHub Release when triggered manually"
+        description: "Publish GitHub App Release when triggered manually"
         type: boolean
         default: false
       release_tag:
@@ -29,8 +29,10 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      model_tag: ${{ steps.ver.outputs.model_tag }}
+      mineru_version: ${{ steps.ver.outputs.mineru_version }}
       should_publish: ${{ steps.ver.outputs.should_publish }}
-      include_models: ${{ steps.ver.outputs.include_models }}
+      force_rebuild_models: ${{ steps.ver.outputs.force_rebuild_models }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,10 +44,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve version and validate tag
+      - name: Resolve app version and model Release tag
         id: ver
         run: |
           VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          MINERU_VER=$(python3 -c "import json; print(json.load(open('backend/pipeline/mineru_manifest.json','rb'))['packages']['mineru'])")
+          MODEL_TAG="models-mineru-${MINERU_VER}"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             if [[ "${TAG}" != "v${VERSION}" ]]; then
@@ -53,19 +57,21 @@ jobs:
               exit 1
             fi
             SHOULD_PUBLISH="true"
-            INCLUDE_MODELS="true"
+            FORCE_REBUILD="false"
           else
             TAG="${{ inputs.release_tag }}"
             if [[ -z "${TAG}" ]]; then
               TAG="v${VERSION}"
             fi
             SHOULD_PUBLISH="${{ inputs.publish_release }}"
-            INCLUDE_MODELS="${{ inputs.include_models }}"
+            FORCE_REBUILD="${{ inputs.force_rebuild_models }}"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "mineru_version=${MINERU_VER}" >> "$GITHUB_OUTPUT"
+          echo "model_tag=${MODEL_TAG}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "include_models=${INCLUDE_MODELS}" >> "$GITHUB_OUTPUT"
+          echo "force_rebuild_models=${FORCE_REBUILD}" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -88,6 +94,111 @@ jobs:
           name: release-frontend-dist
           path: frontend/dist
           retention-days: 3
+
+  ensure-model-release:
+    name: Ensure Permanent Model Release (${{ needs.prepare.outputs.model_tag }})
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check existing model Release assets
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL_TAG: ${{ needs.prepare.outputs.model_tag }}
+          MINERU_VER: ${{ needs.prepare.outputs.mineru_version }}
+          FORCE_REBUILD: ${{ needs.prepare.outputs.force_rebuild_models }}
+        run: |
+          set -euo pipefail
+          if [[ "${FORCE_REBUILD}" == "true" ]]; then
+            echo "Force rebuild requested."
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          EXPECTED=(
+            "veridiff-models-basic-mineru${MINERU_VER}.zip"
+            "veridiff-models-basic-mineru${MINERU_VER}.zip.sha256"
+            "veridiff-models-basic-mineru${MINERU_VER}.tar.gz"
+            "veridiff-models-basic-mineru${MINERU_VER}.tar.gz.sha256"
+            "veridiff-models-vlm-mineru2.5.zip"
+            "veridiff-models-vlm-mineru2.5.zip.sha256"
+            "veridiff-models-vlm-mineru2.5.tar.gz"
+            "veridiff-models-vlm-mineru2.5.tar.gz.sha256"
+          )
+          ASSETS=$(gh release view "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          MISSING=0
+          for name in "${EXPECTED[@]}"; do
+            if ! grep -Fxq "${name}" <<< "${ASSETS}"; then
+              echo "Missing model asset on ${MODEL_TAG}: ${name}"
+              MISSING=1
+            fi
+          done
+          if [[ "${MISSING}" -eq 0 ]]; then
+            echo "All model bundles already exist on Release ${MODEL_TAG}; skipping download & build."
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner SSD headroom
+        if: steps.check.outputs.needs_build == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        if: steps.check.outputs.needs_build == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        if: steps.check.outputs.needs_build == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Download, verify, export & publish permanent model Release
+        if: steps.check.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL_TAG: ${{ needs.prepare.outputs.model_tag }}
+          MINERU_VER: ${{ needs.prepare.outputs.mineru_version }}
+        run: |
+          set -euo pipefail
+          uv python install 3.11
+          uv sync --frozen --no-dev --managed-python --python 3.11
+          uv run --no-sync python -m tools.manage_models setup-env --profile cpu
+          uv run --no-sync python -m tools.manage_models download --tier standard --small-backend onnx --source huggingface
+          uv run --no-sync python -m tools.manage_models export-bundle --bundle all --format both --output-dir dist/models
+          cd dist/models
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          ls -lh
+          cat > model-release-notes.md << EOF
+          ## VeriDiff 通用离线模型包（MinerU ${MINERU_VER}）
+
+          本页面存放跨平台（Windows / Linux x86_64 / Linux ARM64）通用离线模型包，升级 VeriDiff 程序版本时**无需重复下载**。
+
+          - **基础模型包（必需，解锁 \`flash\` / \`basic\`，~700 MB）**：
+            - Windows 推荐：\`veridiff-models-basic-mineru${MINERU_VER}.zip\`
+            - Linux 推荐：\`veridiff-models-basic-mineru${MINERU_VER}.tar.gz\`
+          - **本地离线 VLM 模型包（可选，解锁 \`standard\` / \`advanced\`，~1.18 GB）**：
+            - Windows 推荐：\`veridiff-models-vlm-mineru2.5.zip\`
+            - Linux 推荐：\`veridiff-models-vlm-mineru2.5.tar.gz\`
+
+          ### 使用方法
+          直接解压到 VeriDiff 程序根目录（权重自动落入 \`models/mineru/\`），或解压到任意磁盘并在 Web 界面顶部「模型路径与硬件加速设置」中指定目录路径。
+          EOF
+          if gh release view "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              veridiff-models-* SHA256SUMS.txt --clobber
+            gh release edit "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --notes-file model-release-notes.md
+          else
+            gh release create "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              veridiff-models-* SHA256SUMS.txt \
+              --target "${GITHUB_SHA}" \
+              --title "VeriDiff Offline Models (MinerU ${MINERU_VER})" \
+              --notes-file model-release-notes.md \
+              --latest=false
+          fi
 
   build-app:
     name: Build Portable App (${{ matrix.target }})
@@ -152,11 +263,9 @@ jobs:
           cp -r frontend/dist dist/veridiff/frontend/dist
           chmod +x dist/veridiff/start.sh dist/veridiff/tools/gen_lan_cert.sh
 
-          # Build relocatable MinerU isolated runtime inside the bundle
           ./dist/veridiff/python/bin/python3.11 -m tools.manage_models setup-env \
             --portable --profile "$MINERU_PROFILE" --env-dir dist/veridiff/runtime/mineru-env
 
-          # Verify portable bundle boots cleanly
           (cd dist/veridiff && ./python/bin/python3.11 -m ci.offline_smoke)
 
           ARCHIVE="veridiff-${TAG}-${TARGET}.tar.gz"
@@ -215,46 +324,9 @@ jobs:
             dist/veridiff-*.zip.sha256
           retention-days: 7
 
-  build-models:
-    name: Build Universal Offline Model Bundles
-    if: needs.prepare.outputs.include_models == 'true'
-    needs: [prepare]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Free runner SSD headroom
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: false
-
-      - name: Download & verify MinerU ONNX + VLM GGUF models
-        run: |
-          set -euo pipefail
-          uv python install 3.11
-          uv sync --frozen --no-dev --managed-python --python 3.11
-          uv run --no-sync python -m tools.manage_models setup-env --profile cpu
-          uv run --no-sync python -m tools.manage_models download --tier standard --small-backend onnx --source huggingface
-          uv run --no-sync python -m tools.manage_models export-bundle --bundle all --format both --output-dir dist/models
-          ls -lh dist/models/
-
-      - name: Upload universal model bundles
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-model-bundles
-          path: dist/models/veridiff-models-*
-          retention-days: 7
-
   airgapped-retest:
     name: Portable Bundle Retest with MinerU (${{ matrix.target }})
-    if: needs.prepare.outputs.include_models == 'true'
-    needs: [build-app, build-models]
+    needs: [prepare, build-app, ensure-model-release]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -281,23 +353,23 @@ jobs:
           name: release-app-${{ matrix.target }}
           path: downloaded
 
-      - name: Download universal model bundles
-        uses: actions/download-artifact@v4
-        with:
-          name: release-model-bundles
-          path: downloaded
-
-      - name: Verify SHA-256 and run --network none MinerU OCR smoke on debian:10-slim (glibc 2.28)
+      - name: Download ONLY basic model bundle from permanent Release & run --network none retest (Linux)
         if: matrix.os == 'linux'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET: ${{ matrix.target }}
+          MODEL_TAG: ${{ needs.prepare.outputs.model_tag }}
+          MINERU_VER: ${{ needs.prepare.outputs.mineru_version }}
         run: |
           set -euo pipefail
           cd downloaded
+          gh release download "${MODEL_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            -p "veridiff-models-basic-mineru${MINERU_VER}.tar.gz" \
+            -p "veridiff-models-basic-mineru${MINERU_VER}.tar.gz.sha256"
           sha256sum -c veridiff-*-"${TARGET}".tar.gz.sha256
-          sha256sum -c veridiff-models-basic-*.tar.gz.sha256
+          sha256sum -c "veridiff-models-basic-mineru${MINERU_VER}.tar.gz.sha256"
           APP_TAR=$(ls veridiff-*-"${TARGET}".tar.gz)
-          MODEL_TAR=$(ls veridiff-models-basic-*.tar.gz)
+          MODEL_TAR="veridiff-models-basic-mineru${MINERU_VER}.tar.gz"
           docker pull debian:10-slim
           docker run --rm --network none \
             -v "$(pwd):/pkg:ro" \
@@ -311,14 +383,21 @@ jobs:
               ./python/bin/python3.11 -m ci.offline_smoke --mineru
             "
 
-      - name: Verify SHA-256 and run unpacked portable MinerU OCR smoke on Windows
+      - name: Download ONLY basic model bundle from permanent Release & run unpacked retest (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL_TAG: ${{ needs.prepare.outputs.model_tag }}
+          MINERU_VER: ${{ needs.prepare.outputs.mineru_version }}
         run: |
           $ErrorActionPreference = "Stop"
           Set-Location downloaded
+          $modelZip = "veridiff-models-basic-mineru$($env:MINERU_VER).zip"
+          gh release download $env:MODEL_TAG --repo $env:GITHUB_REPOSITORY `
+            -p $modelZip `
+            -p "$modelZip.sha256"
           $appZip = (Get-Item "veridiff-*-windows-x64.zip").Name
-          $modelZip = (Get-Item "veridiff-models-basic-*.zip").Name
           foreach ($f in @($appZip, $modelZip)) {
             $expected = ((Get-Content "$f.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
             $actual = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -337,55 +416,59 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: >-
-      always() &&
-      needs.prepare.result == 'success' &&
-      needs.build-app.result == 'success' &&
-      (needs.build-models.result == 'success' || needs.build-models.result == 'skipped') &&
-      (needs.airgapped-retest.result == 'success' || needs.airgapped-retest.result == 'skipped') &&
-      needs.prepare.outputs.should_publish == 'true'
-    needs: [prepare, build-app, build-models, airgapped-retest]
+    if: needs.prepare.outputs.should_publish == 'true'
+    needs: [prepare, build-app, ensure-model-release, airgapped-retest]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all release artifacts
+      - name: Download platform app artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-app-*
           path: release-assets
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt and publish GitHub Release
+      - name: Generate SHA256SUMS.txt and publish GitHub App Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          MODEL_TAG: ${{ needs.prepare.outputs.model_tag }}
+          MINERU_VER: ${{ needs.prepare.outputs.mineru_version }}
         run: |
           set -euo pipefail
           cd release-assets
           rm -f SHA256SUMS.txt
           cat *.sha256 | sort -k2 > SHA256SUMS.txt
           ls -lh
-          cat > release-notes.md << 'EOF'
-          ## VeriDiff 离线解压即用包
+          MODEL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${MODEL_TAG}"
+          cat > release-notes.md << EOF
+          ## VeriDiff ${TAG} 离线解压即用包
 
           ### 快速上手（解压即用）
-          1. **下载对应平台程序包**并解压至任意目录（如 `D:\VeriDiff\` 或 `/opt/veridiff/`）：
-             - Windows x64（含 DirectML 集显/独显加速）：`veridiff-*-windows-x64.zip`
-             - Linux x86_64（含 CPU / WebGPU）：`veridiff-*-linux-x86_64.tar.gz`
-             - Linux ARM64 / 麒麟（CPU）：`veridiff-*-linux-aarch64.tar.gz`
-          2. **下载跨平台模型包**并解压到程序根目录（使权重位于 `models/mineru/`，也可解压到任意磁盘并在 Web 界面顶部「模型路径与硬件加速设置」中指定路径）：
-             - 基础模型包（必需，解锁 `flash` / `basic`）：`veridiff-models-basic-mineru4.4.6.*`
-             - 本地离线 VLM 包（可选，解锁 `standard` / `advanced`）：`veridiff-models-vlm-mineru2.5.*`
+          1. **下载本页对应平台程序包**并解压至任意目录（如 \`D:\VeriDiff\\\` 或 \`/opt/veridiff/\`）：
+             - Windows x64（含 DirectML 集显/独显加速）：\`veridiff-${TAG}-windows-x64.zip\`
+             - Linux x86_64（含 CPU / WebGPU）：\`veridiff-${TAG}-linux-x86_64.tar.gz\`
+             - Linux ARM64 / 麒麟（CPU）：\`veridiff-${TAG}-linux-aarch64.tar.gz\`
+          2. **下载跨平台通用离线模型包（首次安装下载一次即可，后续升级复用）**：
+             👉 前往模型发布页：[${MODEL_TAG}](${MODEL_URL})
+             - 基础模型包（必需，解锁 \`flash\` / \`basic\`）：\`veridiff-models-basic-mineru${MINERU_VER}.*\`
+             - 本地离线 VLM 包（可选，解锁 \`standard\` / \`advanced\`）：\`veridiff-models-vlm-mineru2.5.*\`
+             将模型包解压至程序根目录（权重落入 \`models/mineru/\`），或解压至任意磁盘并在 Web 界面顶部「模型路径与硬件加速设置」中指定目录。
           3. **一键启动**：
-             - Windows：双击 `start.bat`
-             - Linux：执行 `./start.sh --local`
-             - 浏览器打开 `http://127.0.0.1:8000` 即可完全离线使用。
+             - Windows：双击 \`start.bat\`
+             - Linux：执行 \`./start.sh --local\`
+             - 浏览器打开 \`http://127.0.0.1:8000\` 即可完全离线使用。
 
-          ### 后续升级
-          程序包不包含用户 `data/` 与 `models/mineru/` 权重；升级新版时仅需下载新平台程序包并复用原有 `models/` 与 `data/` 目录，无需重新下载模型。
+          ### 后续版本升级
+          程序包不包含用户 \`data/\` 与 \`models/mineru/\` 权重；升级新版时仅需下载新版程序包并复用原有 \`models/\` 与 \`data/\` 目录。
           EOF
-          gh release create "${TAG}" \
-            veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt \
-            --title "VeriDiff ${TAG}" \
-            --notes-file release-notes.md || \
-          gh release upload "${TAG}" \
-            veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt \
-            --clobber
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              veridiff-*.zip veridiff-*.tar.gz SHA256SUMS.txt \
+              --title "VeriDiff ${TAG}" \
+              --notes-file release-notes.md
+          fi
