@@ -294,9 +294,9 @@ jobs:
         run: |
           set -euo pipefail
           cd downloaded
-          sha256sum -c "veridiff-*-${TARGET}.tar.gz.sha256"
+          sha256sum -c veridiff-*-"${TARGET}".tar.gz.sha256
           sha256sum -c veridiff-models-basic-*.tar.gz.sha256
-          APP_TAR=$(ls "veridiff-*-${TARGET}.tar.gz")
+          APP_TAR=$(ls veridiff-*-"${TARGET}".tar.gz)
           MODEL_TAR=$(ls veridiff-models-basic-*.tar.gz)
           docker pull debian:10-slim
           docker run --rm --network none \
