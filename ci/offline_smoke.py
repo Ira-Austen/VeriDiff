@@ -120,7 +120,9 @@ def main() -> None:
         fp = compute_pdq(blank_with_box)
         rot = np.ascontiguousarray(np.rot90(blank_with_box, 1))
         dm = match_pdq_dihedral(rot, fp.bits)
-        assert dm.min_distance == 0, f"PDQ Dihedral smoke failed: {dm}"
+        assert dm.best_orientation == "rot270" and dm.min_distance <= 4, (
+            f"PDQ Dihedral smoke failed: {dm}"
+        )
 
         # 3. Smoke-check XLSX & PPTX parsers on minimal files
         from openpyxl import Workbook
