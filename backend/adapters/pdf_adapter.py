@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import json
 import math
+import re
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,8 +25,13 @@ from backend.pipeline.geometry import (
     polygon_bounds,
 )
 
-PDF_ADAPTER_VERSION = "pdf_adapter_v2.0"
+PDF_ADAPTER_VERSION = "pdf_adapter_v2.1"
 _ANNOTATION_PIXEL_LIMIT = 40_000_000
+_PAGE_NUMBER_LINE_RE = re.compile(
+    r"^(?:[-—–·\s]*\d{1,5}[-—–·\s]*|第\s*\d{1,5}\s*页(?:\s*[/／共]\s*第?\s*\d{1,5}\s*页?)?|"
+    r"Page\s+\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -71,6 +77,7 @@ class PageVisibilityReport:
     invisible_text_objects: int
     garbled_char_count: int
     regions: list[PageRegion]
+    path_object_count: int = 0
     annotations: list[PdfAnnotation] = field(default_factory=list)
     annotation_pixels_changed: bool | None = None
     has_unverified_link: bool = False
@@ -310,6 +317,7 @@ class PdfAdapter:
             annot_count = int(pdfium_c.FPDFPage_GetAnnotCount(page))
             image_boxes_display: list[tuple[float, float, float, float]] = []
             invisible_text_count = 0
+            path_object_count = 0
 
             for obj in page.get_objects(max_depth=8):
                 obj_type = obj.type
@@ -326,6 +334,8 @@ class PdfAdapter:
                     except (pdfium.PdfiumError, RuntimeError, ValueError, ZeroDivisionError):
                         disp_bbox = (0.0, 0.0, disp_w, disp_h)
                     image_boxes_display.append(disp_bbox)
+                elif obj_type == pdfium_c.FPDF_PAGEOBJ_PATH:
+                    path_object_count += 1
 
             garbled_count = sum(1 for ch in native_text if _is_garbled_char(ch))
             regions: list[PageRegion] = []
@@ -362,9 +372,132 @@ class PdfAdapter:
                     invisible_text_objects=invisible_text_count,
                     garbled_char_count=garbled_count,
                     regions=regions,
+                    path_object_count=path_object_count,
                 ),
                 base_chain,
             )
+
+    def extract_native_fast_path_page(
+        self,
+        page_index: int,
+        *,
+        min_chars: int = 20,
+        max_paths: int = 15,
+    ) -> dict[str, Any] | None:
+        """对纯原生可选中正文页（无图、无批注、无矢量表格、无乱码/隐藏字）直接用 PDFium 提取物理区块。
+
+        不满足严格纯净条件时返回 None，交由 MinerU 完整版面与 OCR 流水线处理。
+        """
+        report, chain = self._audit_page(page_index)
+        compact_native = "".join(report.native_text.split())
+        if (
+            len(compact_native) < min_chars
+            or report.image_object_count > 0
+            or report.garbled_char_count > 0
+            or report.invisible_text_objects > 0
+            or report.annot_count > 0
+            or report.path_object_count >= max_paths
+        ):
+            return None
+
+        spans: list[tuple[float, float, float, float, str]] = []
+        with closing(self._doc[page_index - 1]) as page, closing(page.get_textpage()) as textpage:
+            rect_count = int(textpage.count_rects())
+            for idx in range(rect_count):
+                left, bottom, right, top = textpage.get_rect(idx)
+                seg = (textpage.get_text_bounded(left, bottom, right, top) or "").strip()
+                if not seg:
+                    continue
+                disp_pts = chain.page_to_display(
+                    [(left, bottom), (right, bottom), (right, top), (left, top)]
+                )
+                x0, y0, x1, y1 = polygon_bounds(chain.normalize_display_points(disp_pts))
+                box = (
+                    max(0.0, min(1.0, x0)),
+                    max(0.0, min(1.0, y0)),
+                    max(0.0, min(1.0, x1)),
+                    max(0.0, min(1.0, y1)),
+                )
+                if box[0] < box[2] and box[1] < box[3]:
+                    spans.append((box[0], box[1], box[2], box[3], seg))
+
+        if not spans:
+            return None
+
+        # 按视觉行合并同一水平基线上的文字矩形，保持自然阅读顺序。
+        spans.sort(key=lambda item: (round(item[1], 3), item[0]))
+        lines: list[dict[str, Any]] = []
+        for x0, y0, x1, y1, seg in spans:
+            if lines:
+                prev = lines[-1]
+                prev_mid = (prev["y0"] + prev["y1"]) * 0.5
+                curr_mid = (y0 + y1) * 0.5
+                line_h = max(prev["y1"] - prev["y0"], y1 - y0, 0.01)
+                if abs(curr_mid - prev_mid) <= line_h * 0.65:
+                    prev["parts"].append((x0, seg))
+                    prev["x0"] = min(prev["x0"], x0)
+                    prev["y0"] = min(prev["y0"], y0)
+                    prev["x1"] = max(prev["x1"], x1)
+                    prev["y1"] = max(prev["y1"], y1)
+                    continue
+            lines.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "parts": [(x0, seg)]})
+
+        line_items: list[tuple[str, list[float], str]] = []
+        for ln in lines:
+            ln["parts"].sort(key=lambda p: p[0])
+            text_line = "".join(p[1] for p in ln["parts"]).strip()
+            if not text_line:
+                continue
+            bbox = [round(ln["x0"], 4), round(ln["y0"], 4), round(ln["x1"], 4), round(ln["y1"], 4)]
+            kind = "text"
+            if (ln["y1"] <= 0.08 or ln["y0"] >= 0.92) and len(text_line) <= 60:
+                if _PAGE_NUMBER_LINE_RE.match(text_line):
+                    kind = "page_number"
+                elif ln["y1"] <= 0.08:
+                    kind = "header"
+                else:
+                    kind = "footer"
+            line_items.append((kind, bbox, text_line))
+
+        # 合并连续正文行为段落块，避免单行过碎，同时保证每个块都有真实边界框。
+        blocks: list[dict[str, Any]] = []
+        for kind, bbox, text_line in line_items:
+            if kind == "text" and blocks and blocks[-1]["type"] == "text":
+                prev_b = blocks[-1]["bbox"]
+                line_h = max(bbox[3] - bbox[1], 0.012)
+                if bbox[1] - prev_b[3] <= line_h * 1.4 and len(blocks[-1]["text"]) < 1200:
+                    blocks[-1]["text"] += "\n" + text_line
+                    blocks[-1]["bbox"] = [
+                        min(prev_b[0], bbox[0]),
+                        min(prev_b[1], bbox[1]),
+                        max(prev_b[2], bbox[2]),
+                        max(prev_b[3], bbox[3]),
+                    ]
+                    continue
+            blocks.append(
+                {
+                    "index": len(blocks),
+                    "path": [],
+                    "type": kind,
+                    "root": kind,
+                    "bbox": bbox,
+                    "continues_prev": False,
+                    "text": text_line,
+                }
+            )
+
+        extracted_compact = "".join("".join(b["text"].split()) for b in blocks)
+        if len(extracted_compact) < len(compact_native) * 0.88:
+            # 若矩形提取与全文存在显著差异，宁可回退 MinerU 也不冒险遗漏。
+            return None
+
+        return {
+            "page": page_index,
+            "blocks": blocks,
+            "display_width": report.display_width,
+            "display_height": report.display_height,
+            "native_fast_path": True,
+        }
 
     def inspect_for_mineru(
         self, page_index: int, *, visual_required: bool = False

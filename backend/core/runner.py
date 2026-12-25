@@ -122,6 +122,9 @@ def _match_anchors(doc: ExtractedInputDoc, side: str, start: int, end: int) -> l
     return doc.stitched.anchors(side, doc.input_id, start, end)
 
 
+_SIMILARITY_CRITICAL_FIELD_TYPES = frozenset({"amount", "date", "percentage", "score"})
+
+
 def _exact_items(
     doc: ExtractedInputDoc, side: str, channels: list[str], excluded: list[tuple[int, int]],
 ) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
@@ -129,6 +132,10 @@ def _exact_items(
     if "critical_fields" in channels:
         cursor = 0
         for field_item in doc.critical_fields:
+            if field_item.field_type not in _SIMILARITY_CRITICAL_FIELD_TYPES:
+                continue
+            if field_item.field_type == "date" and (field_item.canonical_value or "").startswith("DAY-"):
+                continue
             start, end = field_item.char_start, field_item.char_end
             while cursor < len(excluded) and excluded[cursor][1] <= start:
                 cursor += 1
@@ -254,7 +261,7 @@ class JobRunner:
         geom["seals_separated"] = True
         geom["gap_reasons"] = reasons
         geom["gap_reason"] = reasons[0] if reasons else None
-        if ofd_audit is not None:
+        if ofd_audit is not None or geom.get("native_fast_path"):
             source = "native_fast_path"
         else:
             source = "hybrid_ocr" if report and report.native_text.strip() else "ocr_only"
@@ -263,7 +270,9 @@ class JobRunner:
     def _extract_mineru(
         self, *, job_id: str, run_epoch: int, domain_id: str, config: dict, config_digest: str,
         inp: dict, file_path: Path, scope: dict, committed_scopes: set[str],
-        visual_required: bool, algorithm: str, separate_hf: bool, maybe_interrupt: Callable[[], None],
+        visual_required: bool, algorithm: str, separate_hf: bool,
+        header_footer_required: bool = False,
+        maybe_interrupt: Callable[[], None],
     ) -> ExtractedInputDoc:
         """按完整选页上下文解析，按物理单元发布、缓存和检查点恢复。"""
         input_id, blob_id = inp["input_id"], inp["blob_id"]
@@ -334,10 +343,17 @@ class JobRunner:
                           if f.frame_index in selected and f.image_rgb is not None}
                 pages = list(frames)
             doc.selected_units = max(len(selected), 1)
+            use_native_fast_path = (
+                is_pdf
+                and not header_footer_required
+                and config.get("quality_tier") == "fast_similarity"
+                and (config.get("ocr") or {}).get("native_fast_path", "auto") == "auto"
+            )
             policy = sha256_canonical({
                 "scope": selected, "backend": backend, "enumerator": enumerator,
                 "ocr_mode": "auto" if is_paged else "ocr", "separate_hf": separate_hf,
-                "visual": visual_required, "algorithm": algorithm, "dpi": 150, "visual_version": 3,
+                "visual": visual_required, "algorithm": algorithm, "dpi": 150, "visual_version": 4,
+                "native_fast_path": use_native_fast_path,
             })
             keys = {
                 number: build_native_key(
@@ -349,12 +365,34 @@ class JobRunner:
             units = self._restore_mineru_units(doc, domain_id, keys)
 
             started = time.perf_counter()
-            parsed = {}
+            parsed: dict[int, dict[str, Any]] = {}
+            fast_pages_count = 0
+            mineru_pages: list[int] = []
             if len(units) != len(pages):
+                if use_native_fast_path and pdf is not None:
+                    need_mineru = False
+                    non_fast_pages: list[int] = []
+                    for pno in pages:
+                        if pno in units:
+                            if not units[pno].get("native_fast_path"):
+                                non_fast_pages.append(pno)
+                            continue
+                        fast_geom = pdf.extract_native_fast_path_page(pno)
+                        if fast_geom is not None:
+                            parsed[pno] = fast_geom
+                            fast_pages_count += 1
+                        else:
+                            non_fast_pages.append(pno)
+                            need_mineru = True
+                    mineru_pages = non_fast_pages if need_mineru else []
+                else:
+                    mineru_pages = list(pages)
+
+            if mineru_pages:
                 result = mineru.parse_document(
                     pdf=file_path if is_paged else None,
                     frames=frames,
-                    pages=pages,
+                    pages=mineru_pages,
                     tier=backend["tier"],
                     directory=self.store.job_temp_dir(job_id, run_epoch),
                     check_active=check_active,
@@ -379,7 +417,12 @@ class JobRunner:
                             }
                         }
                     )
-                parsed = {p["page"]: p for p in result.pages}
+                for p in result.pages:
+                    parsed[p["page"]] = p
+            if is_pdf:
+                cached_fast = sum(1 for g in units.values() if g.get("native_fast_path"))
+                doc.backend["native_fast_path_pages"] = fast_pages_count + cached_fast
+                doc.backend["mineru_pages"] = len(pages) - doc.backend["native_fast_path_pages"]
 
             for number in pages:
                 check_active()
@@ -415,8 +458,13 @@ class JobRunner:
                         job_id=job_id, run_epoch=run_epoch, stage="EXTRACT", scope_key=scope_key,
                         config_digest=config_digest, pipeline_digest=policy,
                         elapsed_ms=(time.perf_counter() - started) * 1000,
-                        event_payload={"input_id": input_id, label: number, "cache_hit": cached,
-                                       "engine": "mineru", "tier": backend["tier"]},
+                        event_payload={
+                            "input_id": input_id,
+                            label: number,
+                            "cache_hit": cached,
+                            "engine": "pdfium_native" if units[number].get("native_fast_path") else "mineru",
+                            "tier": backend["tier"],
+                        },
                     )
                     maybe_interrupt()
                 started = time.perf_counter()
@@ -472,7 +520,7 @@ class JobRunner:
         algorithm = config.get("visual", {}).get("candidate_algorithm", "pdq256")
         render_policy = {
             "dpi": 150, "visual_required": visual_required,
-            "needs_text": needs_text, "algorithm": algorithm, "visual_version": 3,
+            "needs_text": needs_text, "algorithm": algorithm, "visual_version": 4,
         }
         render_policy_digest = sha256_canonical(render_policy)
 
@@ -496,7 +544,9 @@ class JobRunner:
                 job_id=job_id, run_epoch=run_epoch, domain_id=domain_id, config=config,
                 config_digest=config_digest, inp=inp, file_path=file_path, scope=scope,
                 committed_scopes=committed_scopes, visual_required=visual_required,
-                algorithm=algorithm, separate_hf=separate_hf, maybe_interrupt=_maybe_interrupt,
+                algorithm=algorithm, separate_hf=separate_hf,
+                header_footer_required="header_footer" in required_channels,
+                maybe_interrupt=_maybe_interrupt,
             )
 
         if fmt == "pdf":
@@ -1147,6 +1197,7 @@ class JobRunner:
                                 pdq_hex=vp.pdq,
                                 quality=vp.quality,
                                 candidates=vp.candidates,
+                                is_blank=vp.is_blank,
                             )
                     indexed_visual_pairs, vis_stats = vis_index.find_all_to_all_pairs(doc_order=doc_order)
                 else:
@@ -1163,6 +1214,7 @@ class JobRunner:
                                 pdq_hex=vp.pdq,
                                 quality=vp.quality,
                                 candidates=vp.candidates,
+                                is_blank=vp.is_blank,
                             )
                     query_entries: list[IndexedVisualEntry] = []
                     q_seq = 0
@@ -1180,6 +1232,7 @@ class JobRunner:
                                     pdq_int=int(vp.pdq, 16),
                                     quality=vp.quality,
                                     variants=tuple((k, int(v, 16)) for k, v in vp.candidates.items()),
+                                    is_blank=vp.is_blank,
                                 )
                             )
                             q_seq += 1
@@ -1296,6 +1349,21 @@ class JobRunner:
             has_conclusion_affecting_truncation=any(p["metrics"].get("truncated_postings") for p in pairs_payload),
         )
 
+        backends = [doc.backend for doc in extracted if doc.backend]
+        if backends:
+            primary_backend = dict(
+                next((b for b in backends if b.get("provider")), backends[0])
+            )
+            if any("native_fast_path_pages" in b for b in backends):
+                primary_backend["native_fast_path_pages"] = sum(
+                    int(b.get("native_fast_path_pages") or 0) for b in backends
+                )
+                primary_backend["mineru_pages"] = sum(
+                    int(b.get("mineru_pages") or 0) for b in backends
+                )
+        else:
+            primary_backend = {"ocr_engine": "none"}
+
         self.writer.advance_job(job_id, run_epoch, "FINALIZE")
         result_id = self.writer.freeze_result(
             job_id=job_id,
@@ -1309,7 +1377,7 @@ class JobRunner:
             summary=summary_payload,
             pairs=pairs_payload,
             unit_extractions={doc.input_id: doc.extraction_ids for doc in extracted},
-            actual_backend=next((doc.backend for doc in extracted if doc.backend), {"ocr_engine": "none"}),
+            actual_backend=primary_backend,
         )
         self.writer.append_job_event(
             job_id=job_id,

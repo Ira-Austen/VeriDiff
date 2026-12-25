@@ -94,6 +94,28 @@ def test_amount_unit_alone_never_replaces_a_bid_with_zero():
     assert same_value.format_only
 
 
+def test_amount_excludes_section_numbers_years_and_codes():
+    """条款编号（1.1、10.2、3.1.2）、年份（2017年/2025）、文号及非货币量词不得误判为金额。"""
+    noise = (
+        "1.1 总则 1.2 适用范围 10.3 评分细则 3.1.2 资格要求\n"
+        "十一、投标费用\n11.1 投标人应自行承担全部费用。\n"
+        "九、付款与费用\n9.1 合同签订后付款。\n"
+        "2017年度预算通知，2018年及2025年执行，文号〔2011〕300号，\n"
+        "项目编号 TC1509264，GB/T 2024，联系电话 010-62781234，\n"
+        "从业人员 1000 人以下，面积 2000 平方米，限期 30 天。"
+    )
+    assert [f for f in extract_critical_fields(noise) if f.field_type == "amount"] == []
+
+    real = "项目预算：50000，单价：1250.00，合同价 120,000.00，另付人民币 8.5 万元。"
+    amounts = [f for f in extract_critical_fields(real) if f.field_type == "amount"]
+    assert [(a.raw_text, a.canonical_value) for a in amounts] == [
+        ("50000", "50000"),
+        ("1250.00", "1250"),
+        ("120,000.00", "120000"),
+        ("人民币 8.5 万元", "85000"),
+    ]
+
+
 def test_chinese_amount_keeps_fen_changes_and_excludes_minutes():
     (change,) = compare_critical_fields("壹拾贰元叁角伍分", "壹拾贰元叁角陆分")
     assert not change.format_only

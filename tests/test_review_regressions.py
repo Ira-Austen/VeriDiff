@@ -613,3 +613,39 @@ def test_cli_uses_config_and_device_overrides(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("VERIDIFF_DEVICE", "unsupported")
     with pytest.raises(ValueError, match="unsupported"):
         main.cli()
+
+
+def test_bidding_native_fast_path_skips_mineru_and_filters_similarity_noise(project, monkeypatch):
+    """fast_similarity 下纯原生正文 PDF 走 PDFium 快速通道；无关标书不因否定词/条款编号误报串标。"""
+    monkeypatch.setattr(
+        mineru,
+        "verify_runtime",
+        lambda *a, **kw: {"mineru": "4.4.6", "manifest_sha256": "fastpath-test"},
+    )
+    called_pages: list[list[int]] = []
+
+    def fail_if_called(**kw):
+        called_pages.append(list(kw["pages"]))
+        raise AssertionError(f"纯原生正文页不应触发 MinerU: {kw['pages']}")
+
+    monkeypatch.setattr(mineru, "parse_document", fail_if_called)
+
+    pdf_a = _pdf(
+        "Section 1.1 General Rules 2017",
+        "All contractors shall comply with alpha procurement guidelines carefully.",
+    )
+    pdf_b = _pdf(
+        "Section 1.1 General Rules 2017",
+        "Independent vendors prepare separate beta deliverables for evaluation.",
+    )
+    files = [_file(project, pdf_a, "bid_a.pdf"), _file(project, pdf_b, "bid_b.pdf")]
+    _, summary, pair, evidence = _run(
+        project,
+        _body(files, ["text", "critical_fields", "visual"], "all_to_all", "bidding"),
+    )
+    assert called_pages == []
+    assert summary["actual_backend"]["native_fast_path_pages"] == 4
+    assert summary["actual_backend"]["mineru_pages"] == 0
+    # 1.1 与 2017 不再误判为金额，无多余 critical_fields 误报
+    assert not [e for e in evidence if e["channel"] == "critical_fields"]
+    assert pair["coverage"] in ("COMPLETE", "PARTIAL")

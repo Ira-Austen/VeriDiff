@@ -50,6 +50,7 @@ class OcrProfileConfig(BaseModel):
     tier: Literal["auto", "flash", "basic", "standard", "advanced"] = "auto"
     reuse: Literal["exact_input_only"] = "exact_input_only"
     verify_regions: bool = True
+    native_fast_path: Literal["auto", "off"] = "auto"
 
 
 class MatchingProfileConfig(BaseModel):

@@ -198,3 +198,52 @@ def test_large_image_batch_api_mih_pruning_clusters_and_cache_reuse(tmp_path: Pa
         pairs2 = client.get(f"/api/v1/projects/{pid}/results/{rid2}/matrix").json()["pairs"]
         assert len(pairs2) == len(pairs)
         assert second_ms < first_ms * 1.5  # cache avoids re-decoding & re-encoding PNGs
+
+
+def test_blank_and_zero_quality_pages_never_explode_false_visual_candidates() -> None:
+    """空白页（is_blank=True）及单侧低梯度页不得越过阈值与正文高梯度页产生海量误召回。"""
+    idx = VisualHashIndex(max_distance=16)
+    doc_order = {"blank_doc": 0, "low_grad": 1, "rich_doc": 2}
+    idx.add(
+        doc_id="blank_doc",
+        page_index=1,
+        width=800,
+        height=1100,
+        digest="blank_dig",
+        thumbnail_digest="blank_thumb",
+        pdq_hex="0" * 64,
+        quality=0,
+        candidates={"rot0": "0" * 64},
+        is_blank=True,
+    )
+    idx.add(
+        doc_id="low_grad",
+        page_index=1,
+        width=800,
+        height=1100,
+        digest="low_dig",
+        thumbnail_digest="low_thumb",
+        pdq_hex="0" * 64,
+        quality=0,
+        candidates={"rot0": "0" * 64},
+        is_blank=False,
+    )
+    # 模拟多页完全不同的高梯度正文页（汉明距离 128 >> 16）
+    rich_hex = "f0" * 32
+    for pno in range(1, 21):
+        idx.add(
+            doc_id="rich_doc",
+            page_index=pno,
+            width=800,
+            height=1100,
+            digest=f"rich_dig_{pno}",
+            thumbnail_digest=f"rich_thumb_{pno}",
+            pdq_hex=rich_hex,
+            quality=95,
+            candidates={"rot0": rich_hex},
+            is_blank=False,
+        )
+
+    pairs, stats = idx.find_all_to_all_pairs(doc_order=doc_order)
+    assert pairs == {}
+    assert stats.candidate_page_pairs == 0

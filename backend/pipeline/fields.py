@@ -32,6 +32,16 @@ _AMOUNT_ARABIC_RE = re.compile(
     r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+\.\d+|-?\d+)"
     rf"(?:{_AMOUNT_GAP}((?:[亿万千百]{_AMOUNT_GAP})?元整?|万|亿))?"
 )
+_AMOUNT_FINANCIAL_CONTEXT_RE = re.compile(
+    r"(?:金额|报价|总价|单价|预算|限价|合价|价款|费用|保证金|押金|合同价|中标价|投标价|"
+    r"总额|总计|合计|小计|付费|支付|罚款|违约金|赔付|赔偿|标底|概算|估算|资费|款项|"
+    r"实付|应付|实收|应收|人民币|RMB|CNY|USD)[ \t]*[：:为是]?[ \t]*$"
+)
+_NON_MONEY_SUFFIX_RE = re.compile(
+    r"^\s*(?:年|月|日|号|条|款|项|章|节|页|份|个|次|人|名|台|套|件|批|种|类|家|处|所|"
+    r"天|周|小时|分钟|秒|米|厘米|毫米|千米|公里|平方米|㎡|m²|吨|千克|公斤|克|升|毫升|"
+    r"度|倍|分|级|版|层|栋|室|楼|区|县|市|省|%|％|‰)"
+)
 _CNY_SCALES = {
     "元": 1,
     "百元": 100,
@@ -300,9 +310,32 @@ def extract_critical_fields(text: str) -> list[CriticalField]:
         curr = m.group(1)
         num_str = m.group(2)
         unit = "".join(m.group(3).split()).removesuffix("整") if m.group(3) else None
-        has_money_cue = bool(curr or unit or "," in num_str or "." in num_str)
-        if not has_money_cue and len(num_str.lstrip("-")) < 4:
-            continue
+        if not curr and not unit:
+            prev_ch = text[m.start() - 1] if m.start() > 0 else ""
+            next_ch = text[m.end()] if m.end() < len(text) else ""
+            # 排除章节编号（如 1.1、1.2.3）、编码/文号/电话（如 2024-04、TC1509264）及非货币量词（如 2017年、300号）。
+            if prev_ch in {".", "/", "-", "_"} or (prev_ch.isascii() and prev_ch.isalnum()):
+                continue
+            if next_ch in {".", "/", "_"} or (next_ch.isascii() and next_ch.isalnum()):
+                continue
+            if next_ch == "-" and m.end() + 1 < len(text) and text[m.end() + 1].isalnum():
+                continue
+            if _NON_MONEY_SUFFIX_RE.match(text[m.end() : m.end() + 8]):
+                continue
+            has_comma = "," in num_str
+            if not has_comma:
+                prefix = text[max(0, m.start() - 16) : m.start()]
+                if not _AMOUNT_FINANCIAL_CONTEXT_RE.search(prefix):
+                    continue
+                digits_only = num_str.lstrip("-")
+                if "." not in digits_only:
+                    if len(digits_only) < 2 or (len(digits_only) == 4 and 1900 <= int(digits_only) <= 2099):
+                        continue
+                else:
+                    # 裸小数无币种/单位时，拒绝类似条款编号（如 "费用 11.1 投标人"）的 1 位小数，保留 2 位财务小数如 1250.00。
+                    frac = digits_only.split(".", 1)[1]
+                    if len(frac) != 2:
+                        continue
         try:
             dec = Decimal(num_str.replace(",", ""))
         except InvalidOperation:

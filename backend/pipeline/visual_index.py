@@ -55,6 +55,7 @@ class IndexedVisualEntry:
     pdq_int: int
     quality: int
     variants: tuple[tuple[str, int], ...]
+    is_blank: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ class VisualHashIndex:
         pdq_hex: str,
         quality: int,
         candidates: dict[str, str],
+        is_blank: bool = False,
     ) -> int:
         t0 = time.perf_counter()
         eid = len(self.entries)
@@ -153,17 +155,19 @@ class VisualHashIndex:
             pdq_int=pdq_int,
             quality=quality,
             variants=parsed_variants,
+            is_blank=is_blank,
         )
         self.entries.append(entry)
 
-        self._exact_digest[(width, height, digest)].append(eid)
-        self._thumb_digest[thumbnail_digest].append(eid)
-        if quality <= 0:
-            self._zero_quality_ids.append(eid)
+        if not is_blank:
+            self._exact_digest[(width, height, digest)].append(eid)
+            self._thumb_digest[thumbnail_digest].append(eid)
+            if quality <= 0:
+                self._zero_quality_ids.append(eid)
 
-        for t_idx, (shift, mask, _) in enumerate(self._layout):
-            chunk = (pdq_int >> shift) & mask
-            self._tables[t_idx][chunk].append(eid)
+            for t_idx, (shift, mask, _) in enumerate(self._layout):
+                chunk = (pdq_int >> shift) & mask
+                self._tables[t_idx][chunk].append(eid)
 
         self._dirty_matrix = True
         self.build_ms += (time.perf_counter() - t0) * 1000.0
@@ -218,8 +222,11 @@ class VisualHashIndex:
         variants: tuple[tuple[str, int], ...],
         exclude_doc_id: str | None = None,
         min_entry_id: int = 0,
+        is_blank: bool = False,
     ) -> list[int]:
-        """Return verified candidate entry_ids matching exact, thumbnail, zero-quality, or Hamming <= max_distance."""
+        """Return verified candidate entry_ids matching exact, thumbnail, paired zero-quality, or Hamming <= max_distance."""
+        if is_blank:
+            return []
         raw_cands: set[int] = set()
 
         exact_hits = self._exact_digest.get((width, height, digest))
@@ -230,9 +237,8 @@ class VisualHashIndex:
         if thumb_hits:
             raw_cands.update(thumb_hits)
 
-        if quality <= 0:
-            raw_cands.update(range(min_entry_id, len(self.entries)))
-        elif self._zero_quality_ids:
+        # 低梯度图（quality <= 0）仅与同为低梯度的非空页互核，不再与高梯度正文页全量交叉爆炸。
+        if quality <= 0 and self._zero_quality_ids:
             raw_cands.update(self._zero_quality_ids)
 
         for _, v_int in variants:
@@ -245,12 +251,14 @@ class VisualHashIndex:
             if eid < min_entry_id:
                 continue
             target = entries[eid]
+            if target.is_blank:
+                continue
             if exclude_doc_id is not None and target.doc_id == exclude_doc_id:
                 continue
             if (
                 (width, height) == (target.width, target.height)
                 and digest == target.digest
-            ) or thumbnail_digest == target.thumbnail_digest or quality <= 0 or target.quality <= 0:
+            ) or thumbnail_digest == target.thumbnail_digest or (quality <= 0 and target.quality <= 0):
                 verified.append(eid)
                 continue
             t_pdq = target.pdq_int
@@ -271,6 +279,8 @@ class VisualHashIndex:
         total_cands = 0
 
         for entry in self.entries:
+            if entry.is_blank:
+                continue
             hits = self.query_entry_candidates(
                 width=entry.width,
                 height=entry.height,
@@ -280,6 +290,7 @@ class VisualHashIndex:
                 variants=entry.variants,
                 exclude_doc_id=entry.doc_id,
                 min_entry_id=entry.entry_id + 1,
+                is_blank=entry.is_blank,
             )
             total_cands += len(hits)
             for hid in hits:
@@ -315,6 +326,8 @@ class VisualHashIndex:
         total_cands = 0
 
         for q in query_entries:
+            if q.is_blank:
+                continue
             hits = self.query_entry_candidates(
                 width=q.width,
                 height=q.height,
@@ -324,6 +337,7 @@ class VisualHashIndex:
                 variants=q.variants,
                 exclude_doc_id=q.doc_id,
                 min_entry_id=0,
+                is_blank=q.is_blank,
             )
             total_cands += len(hits)
             for hid in hits:
