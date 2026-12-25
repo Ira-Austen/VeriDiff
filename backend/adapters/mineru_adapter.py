@@ -113,6 +113,56 @@ def require_tier_available(runtime: dict[str, Any], tier: str) -> None:
         )
 
 
+def _hardware_supports_auto_vlm(hw: dict[str, Any]) -> bool:
+    """判断当前硬件是否满足自动升档到本地 Standard VLM 的稳定加速条件。"""
+    if not hw.get("available"):
+        return False
+    recommended = set(hw.get("recommended_tiers") or ())
+    if "standard" not in recommended:
+        return False
+    onnx_sel = (hw.get("onnx") or {}).get("selected_device")
+    if isinstance(onnx_sel, dict) and onnx_sel.get("device") == "gpu":
+        return True
+    torch_sel = (hw.get("torch") or {}).get("selected_device")
+    if isinstance(torch_sel, dict):
+        dev = str(torch_sel.get("device") or "cpu").split(":", 1)[0]
+        if dev != "cpu":
+            return True
+    return False
+
+
+def resolve_upgrade_chain(
+    base_tier: str,
+    mode: str,
+    runtime: dict[str, Any],
+    settings: RuntimeSettings = _DEFAULT_SETTINGS,
+) -> list[str]:
+    """按硬件能力与本地模型就绪情况计算高于 base_tier 的有序智能升档链。"""
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode == "off" or base_tier not in SUPPORTED_TIERS:
+        return []
+    available = [t for t in SUPPORTED_TIERS if t in (runtime.get("available_tiers") or ("flash", "basic"))]
+    if not available:
+        return []
+
+    if norm_mode == "auto":
+        max_tier = "basic"
+        if "standard" in available and _hardware_supports_auto_vlm(probe_hardware(settings)):
+            max_tier = "standard"
+    elif norm_mode in SUPPORTED_TIERS:
+        max_tier = norm_mode
+    else:
+        return []
+
+    base_idx = SUPPORTED_TIERS.index(base_tier)
+    max_idx = SUPPORTED_TIERS.index(max_tier)
+    return [
+        t
+        for idx, t in enumerate(SUPPORTED_TIERS)
+        if base_idx < idx <= max_idx and t in available
+    ]
+
+
 def _env_dir(settings: RuntimeSettings = _DEFAULT_SETTINGS) -> Path:
     if settings.mineru_env_dir:
         return Path(settings.mineru_env_dir).expanduser().resolve()
@@ -714,6 +764,70 @@ def _ocr_input(
     return target, hidden
 
 
+def prepare_pdf_ocr_input(
+    pdf: Path,
+    pages: list[int],
+    work_root: Path,
+    check_active: Callable[[], None],
+) -> tuple[Path, dict[int, list[int]]]:
+    """在主线程串行完成 PDF 签章隐藏副本准备，供后续与子进程推理并行执行 PDFium 渲染。"""
+    try:
+        return _ocr_input(pdf, pages, work_root, check_active)
+    except (OSError, ValueError, PdfiumError) as exc:
+        raise MineruParseError("无法生成签章识别副本，未切换引擎") from exc
+
+
+def run_prepared_parse(
+    *,
+    source: Path | None,
+    hidden: dict[int, list[int]],
+    frames: dict[int, np.ndarray],
+    pages: list[int],
+    tier: str,
+    work_dir: Path,
+    check_active: Callable[[], None],
+    source_format: str,
+    settings: RuntimeSettings = _DEFAULT_SETTINGS,
+) -> MineruParseResult:
+    """仅执行子进程 IPC 与结果回读，主进程零 PDFium 调用，可安全在子线程中与渲染并行。"""
+    if not pages:
+        return MineruParseResult(pages=[], runtime={})
+    if tier not in SUPPORTED_TIERS:
+        raise MineruUnavailableError(f"不支持的 MinerU 档位: {tier!r}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    request = {
+        "pages": pages,
+        "tier": tier,
+        "format": source_format,
+        "path": str(source.resolve()) if source else None,
+        "pdf": str(source.resolve()) if (source_format == "pdf" and source) else None,
+    }
+    for number, pixels in frames.items():
+        Image.fromarray(pixels).save(work_dir / f"{number}.png")
+    check_active()
+    per_page_timeout = 240 if tier in VLM_TIERS else 90
+    base_timeout = 180 if tier in VLM_TIERS else 120
+    runtime_info = _WORKER_POOL.run_request(
+        python_bin=_python(settings),
+        env=_environment(settings),
+        request=request,
+        work_dir=work_dir,
+        deadline=time.monotonic() + base_timeout + per_page_timeout * len(pages),
+        check_active=check_active,
+        idle_timeout_sec=settings.worker_idle_timeout_sec,
+    )
+    try:
+        data = json.loads((work_dir / "result.json").read_text(encoding="utf-8"))
+        if [p["page"] for p in data] != pages:
+            raise MineruParseError("MinerU 返回的物理页与范围不符")
+        for unit in data:
+            if unit["page"] in hidden:
+                unit["ocr_hidden_annotations"] = hidden[unit["page"]]
+        return MineruParseResult(pages=data, runtime=runtime_info)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise MineruParseError("MinerU 解析结果无效") from exc
+
+
 def parse_document(
     *,
     pdf: Path | None,
@@ -734,43 +848,23 @@ def parse_document(
     with tempfile.TemporaryDirectory(dir=directory) as work:
         work_dir = Path(work)
         if fmt == "pdf" and pdf is not None:
-            try:
-                source, hidden = _ocr_input(pdf, pages, work_dir, check_active)
-            except (OSError, ValueError, PdfiumError) as exc:
-                raise MineruParseError("无法生成签章识别副本，未切换引擎") from exc
+            source, hidden = prepare_pdf_ocr_input(pdf, pages, work_dir, check_active)
         else:
             source, hidden = (pdf, {}) if fmt == "ofd" and pdf is not None else (None, {})
-        request = {
-            "pages": pages,
-            "tier": tier,
-            "format": fmt,
-            "path": str(source.resolve()) if source else None,
-            "pdf": str(source.resolve()) if (fmt == "pdf" and source) else None,
-        }
-        for number, pixels in frames.items():
-            Image.fromarray(pixels).save(work_dir / f"{number}.png")
-        check_active()
-        per_page_timeout = 240 if tier in VLM_TIERS else 90
-        base_timeout = 180 if tier in VLM_TIERS else 120
-        runtime_info = _WORKER_POOL.run_request(
-            python_bin=_python(settings),
-            env=_environment(settings),
-            request=request,
-            work_dir=work_dir,
-            deadline=time.monotonic() + base_timeout + per_page_timeout * len(pages),
+        return run_prepared_parse(
+            source=source,
+            hidden=hidden,
+            frames=frames,
+            pages=pages,
+            tier=tier,
+            work_dir=work_dir / "req",
             check_active=check_active,
-            idle_timeout_sec=settings.worker_idle_timeout_sec,
+            source_format=fmt,
+            settings=settings,
         )
-        try:
-            data = json.loads((work_dir / "result.json").read_text(encoding="utf-8"))
-            if [p["page"] for p in data] != pages:
-                raise MineruParseError("MinerU 返回的物理页与范围不符")
-            for unit in data:
-                if unit["page"] in hidden:
-                    unit["ocr_hidden_annotations"] = hidden[unit["page"]]
-            return MineruParseResult(pages=data, runtime=runtime_info)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise MineruParseError("MinerU 解析结果无效") from exc
+
+
+_DEFAULT_PARSE_DOCUMENT = parse_document
 
 
 def physical_text(unit: dict) -> str:

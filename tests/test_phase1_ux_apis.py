@@ -197,3 +197,40 @@ def test_phase1_ux_apis_jobs_delete_document_thumbnail_and_visual_scores(tmp_pat
         assert pair2["metrics"]["visual_summary"]["max_similarity"] > 0.8
         thumb = client.get(f"/api/v1/projects/{pid}/results/{rid2}/inputs/{pair2['input_a_id']}/thumbnail").json()
         assert thumb["thumbnail_data_uri"].startswith("data:image/png;base64,")
+
+        # 4. Job status endpoint reports total_units, progress_pct, eta_seconds, current_phase
+        st2 = client.get(f"/api/v1/projects/{pid}/jobs/{j2['job_id']}").json()
+        assert st2["total_units"] == 2
+        assert st2["progress_pct"] == 100.0
+        assert st2["eta_seconds"] == 0
+        assert st2["current_phase"] == "completed"
+
+
+def test_job_progress_tracker_eta_and_phase_weights() -> None:
+    from backend.core.progress import JobProgressTracker
+
+    tracker = JobProgressTracker()
+    tracker.start_job("job_demo", total_units=20, total_inputs=2)
+    tracker.set_input("job_demo", input_index=1, input_name="bid_a.pdf", phase="mineru_extract")
+    for _ in range(6):
+        tracker.mark_visual_prepared("job_demo")
+    snap_mid = tracker.snapshot("job_demo")
+    assert snap_mid is not None
+    assert snap_mid.total_units == 20
+    assert snap_mid.progress_pct > 2.0
+    assert snap_mid.current_input_name == "bid_a.pdf"
+    assert snap_mid.phase_detail["visual_prepared_units"] == 6
+
+    tracker.mark_upgraded_pages("job_demo", "basic", 3)
+    tracker.mark_upgraded_pages("job_demo", "standard", 1)
+    tracker.set_phase("job_demo", "match", stage="MATCH")
+    snap_match = tracker.snapshot("job_demo")
+    assert snap_match is not None
+    assert snap_match.progress_pct >= 88.0
+    assert snap_match.phase_detail["upgraded_pages_by_tier"] == {"basic": 3, "standard": 1}
+
+    tracker.finish_job("job_demo", "SUCCEEDED")
+    snap_done = tracker.snapshot("job_demo")
+    assert snap_done is not None
+    assert snap_done.progress_pct == 100.0
+    assert snap_done.eta_seconds == 0

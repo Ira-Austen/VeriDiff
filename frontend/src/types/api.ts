@@ -14,6 +14,7 @@ export type ThemePreference = "system" | "light" | "dark";
 export type DeviceMode = "auto" | "cpu" | "gpu";
 export type SmallBackend = "auto" | "onnx" | "torch";
 export type MineruTier = "auto" | "flash" | "basic" | "standard" | "advanced";
+export type SmartTierUpgradeMode = "auto" | "basic" | "standard" | "advanced" | "off";
 
 export interface CapabilityFlag {
   available: boolean;
@@ -267,6 +268,18 @@ export interface JobStatusRecord {
   selected_units?: number;
   fully_checked_units?: number;
   completed_units: number;
+  total_units?: number | null;
+  progress_pct?: number | null;
+  eta_seconds?: number | null;
+  current_phase?: string | null;
+  current_input_name?: string | null;
+  phase_detail?: {
+    visual_prepared_units?: number;
+    upgraded_pages_by_tier?: Record<string, number>;
+    current_input_index?: number;
+    total_inputs?: number;
+    elapsed_seconds?: number;
+  } | null;
   total_inputs: number;
   input_names?: string[];
   latest_event?: JobEventRecord | null;
@@ -332,6 +345,11 @@ export interface ResultSummary {
     provider?: string;
     adapter?: string;
     intra_op_threads?: number;
+    native_fast_path_pages?: number;
+    mineru_pages?: number;
+    table_upgraded_pages?: number;
+    upgraded_pages_by_tier?: Record<string, number>;
+    upgrade_warnings?: string[];
   };
   job_id: string;
   result_id: string;

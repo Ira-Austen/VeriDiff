@@ -18,6 +18,22 @@ const emit = defineEmits<{
 
 const stageLabel = computed(() => {
   if (!props.job) return "";
+  switch (props.job.current_phase) {
+    case "native_fast_path":
+      return "原生正文极速提取";
+    case "mineru_extract":
+      return "OCR 版面识别";
+    case "table_upgrade_basic":
+      return "表格页智能升档 (Basic)";
+    case "tier_upgrade_standard":
+      return "疑难页 VLM 精查 (Standard)";
+    case "tier_upgrade_advanced":
+      return "疑难页深度精查 (Advanced)";
+    case "visual_render":
+      return "页面视觉特征提取";
+    default:
+      break;
+  }
   switch (props.job.stage) {
     case "INVENTORY":
       return "冻结输入快照";
@@ -42,11 +58,46 @@ const isActive = computed(
       props.job.status === "CANCELING")
 );
 
-const elapsedText = computed(() => {
-  const s = Math.max(0, Math.floor(props.elapsedSeconds));
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(s / 60);
   const secs = s % 60;
   return mins > 0 ? `${mins}m ${secs < 10 ? "0" : ""}${secs}s` : `${secs}s`;
+}
+
+const elapsedText = computed(() => formatDuration(props.elapsedSeconds));
+
+const hasDeterminateProgress = computed(
+  () =>
+    props.job !== null &&
+    typeof props.job.progress_pct === "number" &&
+    props.job.progress_pct >= 0 &&
+    (props.job.total_units ?? 0) > 0 &&
+    props.job.status === "RUNNING"
+);
+
+const progressPctClamped = computed(() => {
+  const pct = props.job?.progress_pct;
+  if (typeof pct !== "number") return 0;
+  return Math.max(2, Math.min(100, Math.round(pct)));
+});
+
+const unitsSummary = computed(() => {
+  if (!props.job) return "";
+  const done = props.job.completed_units;
+  const total = props.job.total_units;
+  if (typeof total === "number" && total > 0) {
+    const pct =
+      typeof props.job.progress_pct === "number" ? ` (${Math.round(props.job.progress_pct)}%)` : "";
+    return `${done}/${total} 单元${pct}`;
+  }
+  return `已处理 ${done} 单元`;
+});
+
+const etaText = computed(() => {
+  const eta = props.job?.eta_seconds;
+  if (!isActive.value || typeof eta !== "number" || eta <= 0) return "";
+  return ` · 剩余约 ${formatDuration(eta)}`;
 });
 </script>
 
@@ -63,11 +114,23 @@ const elapsedText = computed(() => {
           <span v-else-if="job.status === 'CANCELED'">任务已取消</span>
           <span v-else>任务执行失败</span>
           <span class="activity-meta tabular">
-            · 已处理 {{ job.completed_units }} 单元 · {{ elapsedText }}
+            · {{ unitsSummary }} · {{ elapsedText }}{{ etaText }}
           </span>
         </div>
+        <div
+          v-if="isActive && job.current_input_name"
+          class="activity-sub"
+          :title="job.current_input_name"
+        >
+          当前文档：{{ job.current_input_name }}
+        </div>
         <div v-if="isActive" class="progress-bar">
-          <div class="progress-indeterminate" />
+          <div
+            v-if="hasDeterminateProgress"
+            class="progress-fill"
+            :style="{ width: `${progressPctClamped}%` }"
+          />
+          <div v-else class="progress-indeterminate" />
         </div>
         <div v-else-if="job.error_message" class="activity-error">
           {{ job.error_message }}
@@ -191,6 +254,16 @@ const elapsedText = computed(() => {
   font-size: 12px;
 }
 
+.activity-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ink-tertiary);
+  max-width: 380px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .activity-error {
   font-size: 12px;
   color: var(--diff-del-ink);
@@ -207,6 +280,16 @@ const elapsedText = computed(() => {
   background: var(--bg-well);
   overflow: hidden;
   position: relative;
+}
+
+.progress-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.35s ease;
 }
 
 .progress-indeterminate {

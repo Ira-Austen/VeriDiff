@@ -8,6 +8,7 @@ import type {
   FileRole,
   FolderGroup,
   MineruTier,
+  SmartTierUpgradeMode,
   ProjectFileRecord,
 } from "../types/api";
 import SegmentedControl, { type SegmentOption } from "./ui/SegmentedControl.vue";
@@ -42,6 +43,7 @@ const errorMsg = ref<string | null>(null);
 const statusNote = ref<string | null>(null);
 const dragTarget = ref<string | null>(null);
 const mineruTier = ref<MineruTier>("auto");
+const smartTierUpgrade = ref<SmartTierUpgradeMode>("auto");
 
 const availableMineruTiers = computed(() => {
   const tiers = props.capabilities?.mineru?.available_tiers;
@@ -343,8 +345,14 @@ async function launchJob() {
       selected_view: f.selected_view || "accepted",
     }));
 
-    const overrides =
-      mineruTier.value !== "auto" ? { ocr: { tier: mineruTier.value } } : undefined;
+    const ocrOverrides: Record<string, string> = {};
+    if (mineruTier.value !== "auto") {
+      ocrOverrides.tier = mineruTier.value;
+    }
+    if (smartTierUpgrade.value !== "auto") {
+      ocrOverrides.smart_tier_upgrade = smartTierUpgrade.value;
+    }
+    const overrides = Object.keys(ocrOverrides).length ? { ocr: ocrOverrides } : undefined;
     const accepted = await api.createJob(pid, {
       compare_mode: compareMode.value,
       profile_id: profileId.value,
@@ -989,6 +997,25 @@ async function launchJob() {
               <option value="advanced" :disabled="!availableMineruTiers.has('advanced')">
                 Advanced · 深度 VLM{{ availableMineruTiers.has("advanced") ? "" : "（缺权重）" }}
               </option>
+            </select>
+            <label class="muted" for="smart-upgrade-select" style="margin-left: 4px">智能升档</label>
+            <select
+              id="smart-upgrade-select"
+              name="smart_tier_upgrade"
+              v-model="smartTierUpgrade"
+              class="select"
+              style="min-height: 31px; font-size: 12.5px"
+              title="按页面表格/模糊缺口自动升档精查；自动模式在独显且就绪本地 VLM 权重时最高升至 Standard"
+            >
+              <option value="auto">自动（按硬件）</option>
+              <option value="basic">仅表格升档 Basic</option>
+              <option value="standard" :disabled="!availableMineruTiers.has('standard')">
+                最高 Standard VLM{{ availableMineruTiers.has("standard") ? "" : "（缺权重）" }}
+              </option>
+              <option value="advanced" :disabled="!availableMineruTiers.has('advanced')">
+                最高 Advanced VLM{{ availableMineruTiers.has("advanced") ? "" : "（缺权重）" }}
+              </option>
+              <option value="off">关闭升档</option>
             </select>
           </div>
 

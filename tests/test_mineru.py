@@ -256,6 +256,7 @@ def test_multiple_review_reasons_count_once_and_survive_cache(project, sdk, monk
 
     monkeypatch.setattr(mineru, "parse_document", parse)
     body = _similarity(project, pages="1-2")
+    body["overrides"] = {"ocr": {"engine": "mineru", "enabled": True, "smart_tier_upgrade": "off"}}
     for _ in range(2):
         _, summary, pair, _ = _run(project, body)
         assert summary["fully_checked_units"] == pair["fully_checked_units"] == 2
@@ -2396,3 +2397,168 @@ def test_manage_models_export_bundle_and_portable_python(tmp_path):
     with zipfile.ZipFile(bundle_zip) as zf:
         names = zf.namelist()
     assert names == ["models/mineru/MinerU-4_models_onnx/Table/unet.onnx"]
+
+
+def test_resolve_upgrade_chain_hardware_aware(monkeypatch):
+    rt_onnx_only = {"available_tiers": ["flash", "basic"]}
+    rt_with_vlm = {"available_tiers": ["flash", "basic", "standard", "advanced"]}
+
+    # 1. 无 VLM 权重时，auto/standard/advanced 均安全止步于 basic
+    assert mineru.resolve_upgrade_chain("flash", "auto", rt_onnx_only) == ["basic"]
+    assert mineru.resolve_upgrade_chain("flash", "standard", rt_onnx_only) == ["basic"]
+    assert mineru.resolve_upgrade_chain("basic", "auto", rt_onnx_only) == []
+    assert mineru.resolve_upgrade_chain("flash", "off", rt_with_vlm) == []
+
+    # 2. 有本地 VLM 但纯 CPU 时，auto 止步于 basic
+    monkeypatch.setattr(
+        mineru,
+        "probe_hardware",
+        lambda *a, **kw: {
+            "available": True,
+            "recommended_tiers": ["flash", "basic"],
+            "onnx": {"selected_device": {"device": "cpu"}},
+        },
+    )
+    assert mineru.resolve_upgrade_chain("flash", "auto", rt_with_vlm) == ["basic"]
+    # 手动显式指定 standard/advanced 时仍尊重用户选择
+    assert mineru.resolve_upgrade_chain("flash", "standard", rt_with_vlm) == ["basic", "standard"]
+    assert mineru.resolve_upgrade_chain("flash", "advanced", rt_with_vlm) == [
+        "basic",
+        "standard",
+        "advanced",
+    ]
+
+    # 3. 独显加速且本地 VLM 就绪时，auto 自动级联至 standard
+    monkeypatch.setattr(
+        mineru,
+        "probe_hardware",
+        lambda *a, **kw: {
+            "available": True,
+            "recommended_tiers": ["flash", "basic", "standard", "advanced"],
+            "onnx": {"selected_device": {"device": "gpu", "backend": "dml"}},
+        },
+    )
+    assert mineru.resolve_upgrade_chain("flash", "auto", rt_with_vlm) == ["basic", "standard"]
+    assert mineru.resolve_upgrade_chain("basic", "auto", rt_with_vlm) == ["standard"]
+
+
+def test_smart_tier_upgrade_cascading_and_vlm_safe_fallback(project, monkeypatch):
+    """验证 flash -> basic -> standard 级联按页升档、off 关闭及 VLM 异常安全回退。"""
+    runtime_vlm = {
+        "mineru": "4.4.6",
+        "manifest_sha256": "upgrade-demo",
+        "available_tiers": ["flash", "basic", "standard", "advanced"],
+    }
+    monkeypatch.setattr(mineru, "verify_runtime", lambda *a, **kw: runtime_vlm)
+    monkeypatch.setattr(
+        mineru,
+        "probe_hardware",
+        lambda *a, **kw: {
+            "available": True,
+            "recommended_tiers": ["flash", "basic", "standard"],
+            "onnx": {"selected_device": {"device": "gpu", "backend": "dml"}},
+        },
+    )
+
+    calls: list[tuple[str, list[int]]] = []
+    fail_standard = {"enabled": False}
+
+    def fake_parse(**kw):
+        kw["check_active"]()
+        tier = kw["tier"]
+        pages = list(kw["pages"])
+        calls.append((tier, pages))
+        if tier == "standard" and fail_standard["enabled"]:
+            raise mineru.MineruParseError("simulated vulkan device lost")
+        out = []
+        for pno in pages:
+            if pno == 1:
+                out.append(_page(1, _block(TEXT)))
+            elif pno == 2:
+                if tier == "flash":
+                    out.append(
+                        _page(
+                            2,
+                            _block("单价\t120万元", kind="table_body", table_grid_review=True),
+                        )
+                    )
+                else:
+                    out.append(
+                        _page(
+                            2,
+                            _block(
+                                "单价\t120万元",
+                                kind="table_body",
+                                html="<table><tr><td>单价</td><td>120万元</td></tr></table>",
+                                table_cells=[
+                                    {"row": 1, "column": 1, "rowspan": 1, "colspan": 1, "start": 0, "end": 2},
+                                    {"row": 1, "column": 2, "rowspan": 1, "colspan": 1, "start": 3, "end": 8},
+                                ],
+                            ),
+                        )
+                    )
+            else:
+                if tier in {"flash", "basic"}:
+                    out.append(
+                        _page(
+                            3,
+                            _block("合价\t500万元", kind="table_body", table_grid_review=True),
+                        )
+                    )
+                else:
+                    out.append(
+                        _page(
+                            3,
+                            _block(
+                                "合价\t500万元",
+                                kind="table_body",
+                                html="<table><tr><td>合价</td><td>500万元</td></tr></table>",
+                                table_cells=[
+                                    {"row": 1, "column": 1, "rowspan": 1, "colspan": 1, "start": 0, "end": 2},
+                                    {"row": 1, "column": 2, "rowspan": 1, "colspan": 1, "start": 3, "end": 8},
+                                ],
+                            ),
+                        )
+                    )
+        return mineru.MineruParseResult(pages=out, runtime={"device": "gpu", "provider": "dml"})
+
+    monkeypatch.setattr(mineru, "parse_document", fake_parse)
+    data = _pdf("p1", "p2", "p3")
+    body = _similarity(project, data=data, pages="1-3")
+    body["overrides"] = {"ocr": {"engine": "mineru", "enabled": True, "smart_tier_upgrade": "auto"}}
+
+    _, summary, _, _ = _run(project, body)
+    assert summary["coverage"] == "COMPLETE"
+    assert summary["fully_checked_units"] == 6
+    assert summary["actual_backend"]["upgraded_pages_by_tier"] == {"basic": 2, "standard": 2}
+    assert summary["actual_backend"]["table_upgraded_pages"] == 4
+    # 同文件复用的两份输入，仅第 1 份解析（第 2 份命中缓存）：flash [1,2,3] -> basic [2,3] -> standard [3]
+    assert calls == [("flash", [1, 2, 3]), ("basic", [2, 3]), ("standard", [3])]
+
+    # 关闭升档时不应触发 basic 或 standard
+    calls.clear()
+    body_off = dict(
+        body, overrides={"ocr": {"engine": "mineru", "enabled": True, "smart_tier_upgrade": "off"}}
+    )
+    _, summary_off, _, _ = _run(project, body_off)
+    assert calls == [("flash", [1, 2, 3])]
+    assert summary_off["coverage"] == "PARTIAL"
+
+    # Standard VLM 异常时应安全降级保留 basic 结果，不导致整份任务失败
+    calls.clear()
+    fail_standard["enabled"] = True
+    body_fb = dict(
+        body,
+        overrides={
+            "ocr": {
+                "engine": "mineru",
+                "enabled": True,
+                "smart_tier_upgrade": "standard",
+                "vlm_upgrade_max_pages": 5,
+            }
+        },
+    )
+    _, summary_fb, _, _ = _run(project, body_fb)
+    assert summary_fb["coverage"] == "PARTIAL"
+    assert summary_fb["actual_backend"]["upgraded_pages_by_tier"] == {"basic": 2}
+    assert any("standard_fallback" in w for w in summary_fb["actual_backend"]["upgrade_warnings"])

@@ -1466,7 +1466,10 @@ def create_v1_router(
             ).fetchone()
             if jrow is None:
                 raise _api_error(404, "JOB_NOT_FOUND", "Job not found")
-            rrow = conn.execute("SELECT result_id, coverage, outcome FROM results WHERE job_id = ?;", (jid,)).fetchone()
+            rrow = conn.execute(
+                "SELECT result_id, coverage, outcome, selected_units FROM results WHERE job_id = ?;",
+                (jid,),
+            ).fetchone()
             done_units = int(
                 conn.execute(
                     "SELECT COUNT(*) AS c FROM work_items WHERE job_id = ? AND stage = 'EXTRACT' AND status = 'COMMITTED';",
@@ -1476,6 +1479,11 @@ def create_v1_router(
             total_inputs = int(
                 conn.execute("SELECT COUNT(*) AS c FROM job_inputs WHERE job_id = ?;", (jid,)).fetchone()["c"]
             )
+            inv_row = conn.execute(
+                "SELECT payload_json FROM job_events WHERE job_id = ? AND event_type = 'INVENTORY_READY' "
+                "ORDER BY event_seq DESC LIMIT 1;",
+                (jid,),
+            ).fetchone()
             ev_row = conn.execute(
                 "SELECT event_seq, stage, event_type, payload_json, created_at FROM job_events "
                 "WHERE job_id = ? ORDER BY event_seq DESC LIMIT 1;",
@@ -1487,6 +1495,32 @@ def create_v1_router(
             out["outcome"] = rrow["outcome"] if rrow else None
             out["completed_units"] = done_units
             out["total_inputs"] = total_inputs
+            live_prog = runner.get_job_progress(jid)
+            if live_prog is not None:
+                out.update(live_prog.to_api_dict())
+            else:
+                inv_payload = json.loads(inv_row["payload_json"] or "{}") if inv_row else {}
+                fallback_total = (
+                    int(rrow["selected_units"])
+                    if (rrow is not None and rrow["selected_units"] is not None)
+                    else inv_payload.get("total_units")
+                )
+                status = str(jrow["status"])
+                if status == "SUCCEEDED":
+                    fallback_pct: float | None = 100.0
+                    fallback_eta: int | None = 0
+                elif fallback_total and int(fallback_total) > 0:
+                    fallback_pct = round(min(99.0, 2.0 + 86.0 * (done_units / int(fallback_total))), 1)
+                    fallback_eta = None
+                else:
+                    fallback_pct = None
+                    fallback_eta = None
+                out["total_units"] = int(fallback_total) if fallback_total is not None else None
+                out["progress_pct"] = fallback_pct
+                out["eta_seconds"] = fallback_eta
+                out["current_phase"] = "completed" if status == "SUCCEEDED" else str(jrow["stage"]).lower()
+                out["current_input_name"] = None
+                out["phase_detail"] = None
             out["latest_event"] = (
                 {
                     "event_seq": int(ev_row["event_seq"]),

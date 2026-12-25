@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
@@ -24,6 +26,7 @@ from backend.adapters.pptx_adapter import PPTX_ADAPTER_VERSION, extract_pptx_pre
 from backend.adapters.text_adapter import TEXT_ADAPTER_VERSION, load_text_document
 from backend.adapters.xlsx_adapter import XLSX_ADAPTER_VERSION, extract_xlsx_workbook
 from backend.core.pairings import load_pairing_snapshot
+from backend.core.progress import JobProgressSnapshot, JobProgressTracker
 from backend.core.runtime_settings import RuntimeSettingsStore
 from backend.core.visual_checks import VisualPage, compare_pages_detailed, store_page
 from backend.pipeline.diff import (
@@ -124,6 +127,115 @@ def _match_anchors(doc: ExtractedInputDoc, side: str, start: int, end: int) -> l
 
 _SIMILARITY_CRITICAL_FIELD_TYPES = frozenset({"amount", "date", "percentage", "score"})
 
+_VLM_UPGRADE_GAP_PRIORITY: dict[str, int] = {
+    "MINERU_NO_BODY_WITH_VISIBLE_CONTENT": 1,
+    "MINERU_UNREADABLE_TABLE": 1,
+    "MINERU_TABLE_GRID_REVIEW": 2,
+    "MINERU_TEXT_COVERAGE_REVIEW": 2,
+    "MINERU_UNREADABLE_REGION": 3,
+}
+
+
+def _select_basic_upgrade_pages(
+    parsed: dict[int, dict[str, Any]], candidate_pages: list[int]
+) -> list[int]:
+    """筛出 flash 检出表格缺口的页，并纳入相邻同含 table_body 的跨页续表页。"""
+    cand_set = set(candidate_pages)
+    flagged: set[int] = set()
+    for pno in candidate_pages:
+        geom = parsed.get(pno)
+        if not geom:
+            continue
+        blocks = geom.get("blocks") or []
+        if any(
+            b.get("table_grid_review") or (b.get("type") == "table_body" and not str(b.get("text") or "").strip())
+            for b in blocks
+        ):
+            flagged.add(pno)
+    if not flagged:
+        return []
+    expanded = set(flagged)
+    for pno in list(flagged):
+        for adj in (pno - 1, pno + 1):
+            if adj in cand_set and adj not in expanded:
+                adj_blocks = (parsed.get(adj) or {}).get("blocks") or []
+                if any(b.get("type") == "table_body" for b in adj_blocks):
+                    expanded.add(adj)
+    return sorted(expanded)
+
+
+def _ocr_solvable_gaps(
+    geom: dict[str, Any],
+    report: Any = None,
+    pixels: np.ndarray | None = None,
+) -> list[str]:
+    reasons = mineru.coverage_gaps(geom.get("blocks") or [], pixels, report)
+    return [r for r in reasons if r in _VLM_UPGRADE_GAP_PRIORITY]
+
+
+def _select_vlm_upgrade_pages(
+    parsed: dict[int, dict[str, Any]],
+    candidate_pages: list[int],
+    precomputed: dict[int, tuple[Any, np.ndarray | None, VisualPage | None]],
+    *,
+    max_pages: int,
+) -> list[int]:
+    """按实质识别缺口严重度挑选适合升档至 Standard / Advanced VLM 的疑难页。"""
+    scored: list[tuple[int, int, int]] = []
+    for pno in candidate_pages:
+        geom = parsed.get(pno)
+        if not geom:
+            continue
+        rep, pix, _ = precomputed.get(pno, (None, None, None))
+        ocr_gaps = _ocr_solvable_gaps(geom, rep, pix)
+        if not ocr_gaps:
+            continue
+        best_prio = min(_VLM_UPGRADE_GAP_PRIORITY[r] for r in ocr_gaps)
+        scored.append((best_prio, -len(ocr_gaps), pno))
+    if not scored:
+        return []
+    scored.sort()
+    if max_pages > 0:
+        scored = scored[:max_pages]
+    return sorted(pno for _, _, pno in scored)
+
+
+def _accept_upgraded_page(
+    prev_geom: dict[str, Any],
+    cand_geom: dict[str, Any],
+    target_tier: str,
+    report: Any = None,
+    pixels: np.ndarray | None = None,
+) -> bool:
+    """无回退验收：确保升档确实改善表格或识别缺口，且不发生显著丢字。"""
+    prev_len = len("".join(mineru.physical_text(prev_geom).split()))
+    cand_len = len("".join(mineru.physical_text(cand_geom).split()))
+    if prev_len >= 20 and cand_len < int(prev_len * 0.85):
+        return False
+
+    if target_tier == "basic":
+        prev_blocks = prev_geom.get("blocks") or []
+        cand_blocks = cand_geom.get("blocks") or []
+        prev_tbl_rev = sum(
+            1
+            for b in prev_blocks
+            if b.get("table_grid_review") or (b.get("type") == "table_body" and not str(b.get("text") or "").strip())
+        )
+        cand_tbl_rev = sum(
+            1
+            for b in cand_blocks
+            if b.get("table_grid_review") or (b.get("type") == "table_body" and not str(b.get("text") or "").strip())
+        )
+        prev_cells = sum(len(b.get("table_cells") or ()) for b in prev_blocks)
+        cand_cells = sum(len(b.get("table_cells") or ()) for b in cand_blocks)
+        return cand_tbl_rev < prev_tbl_rev or cand_cells > prev_cells
+
+    prev_gaps = _ocr_solvable_gaps(prev_geom, report, pixels)
+    cand_gaps = _ocr_solvable_gaps(cand_geom, report, pixels)
+    if len(cand_gaps) < len(prev_gaps):
+        return True
+    return len(cand_gaps) == len(prev_gaps) and cand_len > int(prev_len * 1.15)
+
 
 def _exact_items(
     doc: ExtractedInputDoc, side: str, channels: list[str], excluded: list[tuple[int, int]],
@@ -178,9 +290,13 @@ class JobRunner:
         self.settings_store = settings_store or RuntimeSettingsStore()
         self._pool: ThreadPoolExecutor | None = None
         self._execution_lock = Lock()
+        self._progress = JobProgressTracker()
         self.db = db
         self.store = store
         self.writer = writer
+
+    def get_job_progress(self, job_id: str) -> JobProgressSnapshot | None:
+        return self._progress.snapshot(job_id)
 
     def _load_job_context(self, job_id: str) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
         with self.db.read_connection() as conn:
@@ -230,13 +346,20 @@ class JobRunner:
         ofd_audit: OfdAuditResult | None,
         pixels: np.ndarray | None, domain_id: str, blob_id: str,
         visual_required: bool, algorithm: str,
+        precomputed: tuple[Any, np.ndarray | None, VisualPage | None] | None = None,
     ) -> tuple[str, list[dict]]:
         """用原页核对 SDK 输出，保留实际显示尺寸及复核依据。"""
         number = geom["page"]
         geom["backend"] = doc.backend
         report = None
+        pre_visual: VisualPage | None = None
+        if precomputed is not None:
+            report, pre_pixels, pre_visual = precomputed
+            if pre_pixels is not None:
+                pixels = pre_pixels
         if pdf:
-            report, pixels = pdf.inspect_for_mineru(number, visual_required=visual_required)
+            if report is None:
+                report, pixels = pdf.inspect_for_mineru(number, visual_required=visual_required)
             width, height = report.display_width, report.display_height
             if report.annot_count:
                 geom["pdf_annotations"] = [asdict(item) for item in report.annotations]
@@ -250,7 +373,10 @@ class JobRunner:
         else:
             raise mineru.MineruParseError("缺少原图像素")
         geom.update(display_width=width, display_height=height)
-        if pixels is not None and (visual_required or not pdf):
+        if pre_visual is not None and (visual_required or not pdf):
+            doc.visuals[number] = pre_visual
+            geom.update(visual_page=asdict(pre_visual), preview_relpath=pre_visual.path)
+        elif pixels is not None and (visual_required or not pdf):
             visual = store_page(self.store, domain_id, blob_id, number, pixels, algorithm)
             doc.visuals[number] = visual
             geom.update(visual_page=asdict(visual), preview_relpath=visual.path)
@@ -343,17 +469,28 @@ class JobRunner:
                           if f.frame_index in selected and f.image_rgb is not None}
                 pages = list(frames)
             doc.selected_units = max(len(selected), 1)
+            ocr_cfg = config.get("ocr") or {}
             use_native_fast_path = (
                 is_pdf
                 and not header_footer_required
                 and config.get("quality_tier") == "fast_similarity"
-                and (config.get("ocr") or {}).get("native_fast_path", "auto") == "auto"
+                and ocr_cfg.get("native_fast_path", "auto") == "auto"
+            )
+            smart_upgrade_mode = str(ocr_cfg.get("smart_tier_upgrade", "auto"))
+            vlm_upgrade_max = int(ocr_cfg.get("vlm_upgrade_max_pages", 12))
+            upgrade_chain = (
+                mineru.resolve_upgrade_chain(backend["tier"], smart_upgrade_mode, runtime, settings)
+                if is_pdf
+                else []
             )
             policy = sha256_canonical({
                 "scope": selected, "backend": backend, "enumerator": enumerator,
                 "ocr_mode": "auto" if is_paged else "ocr", "separate_hf": separate_hf,
                 "visual": visual_required, "algorithm": algorithm, "dpi": 150, "visual_version": 4,
                 "native_fast_path": use_native_fast_path,
+                "smart_tier_upgrade": smart_upgrade_mode,
+                "upgrade_chain": upgrade_chain,
+                "vlm_upgrade_max_pages": vlm_upgrade_max,
             })
             keys = {
                 number: build_native_key(
@@ -366,10 +503,12 @@ class JobRunner:
 
             started = time.perf_counter()
             parsed: dict[int, dict[str, Any]] = {}
+            precomputed_visual: dict[int, tuple[Any, np.ndarray | None, VisualPage | None]] = {}
             fast_pages_count = 0
             mineru_pages: list[int] = []
             if len(units) != len(pages):
                 if use_native_fast_path and pdf is not None:
+                    self._progress.set_phase(job_id, "native_fast_path")
                     need_mineru = False
                     non_fast_pages: list[int] = []
                     for pno in pages:
@@ -388,41 +527,226 @@ class JobRunner:
                 else:
                     mineru_pages = list(pages)
 
-            if mineru_pages:
-                result = mineru.parse_document(
-                    pdf=file_path if is_paged else None,
-                    frames=frames,
-                    pages=mineru_pages,
-                    tier=backend["tier"],
-                    directory=self.store.job_temp_dir(job_id, run_epoch),
-                    check_active=check_active,
-                    source_format="pdf" if is_pdf else "ofd" if is_ofd else "image",
-                    settings=settings,
-                )
-                if result.runtime:
-                    doc.backend.update(
-                        {
-                            k: v
-                            for k, v in result.runtime.items()
-                            if k
-                            in {
-                                "device",
-                                "small_backend",
-                                "provider",
-                                "adapter",
-                                "adapter_kind",
-                                "reason",
-                                "intra_op_threads",
-                                "inter_op_threads",
-                            }
+            upgraded_by_tier: dict[str, int] = {}
+            upgrade_warnings: list[str] = []
+
+            def _apply_runtime_info(rt: dict[str, Any]) -> None:
+                if not rt:
+                    return
+                doc.backend.update(
+                    {
+                        k: v
+                        for k, v in rt.items()
+                        if k
+                        in {
+                            "device",
+                            "small_backend",
+                            "provider",
+                            "adapter",
+                            "adapter_kind",
+                            "reason",
+                            "intra_op_threads",
+                            "inter_op_threads",
                         }
+                    }
+                )
+
+            def _precompute_pdf_visuals(target_pages: list[int]) -> None:
+                if pdf is None or not target_pages:
+                    return
+                vis_workers = min(4, max(1, os.cpu_count() or 2))
+                pending_store: list[tuple[int, Any, np.ndarray | None, Future[VisualPage] | None]] = []
+                with ThreadPoolExecutor(max_workers=vis_workers, thread_name_prefix="veridiff-vis") as vis_pool:
+                    try:
+                        for pno in target_pages:
+                            check_active()
+                            rep, pix = pdf.inspect_for_mineru(pno, visual_required=visual_required)
+                            fut = (
+                                vis_pool.submit(
+                                    store_page, self.store, domain_id, blob_id, pno, pix, algorithm
+                                )
+                                if (pix is not None and visual_required)
+                                else None
+                            )
+                            pending_store.append((pno, rep, pix, fut))
+                        for pno, rep, pix, fut in pending_store:
+                            check_active()
+                            vis = fut.result() if fut is not None else None
+                            precomputed_visual[pno] = (rep, pix, vis)
+                            self._progress.mark_visual_prepared(job_id)
+                    except BaseException:
+                        for _, _, _, fut in pending_store:
+                            if fut is not None:
+                                fut.cancel()
+                        raise
+
+            def _run_upgrades(
+                *,
+                prepared_source: Path | None,
+                prepared_hidden: dict[int, list[int]],
+                work_root: Path | None,
+            ) -> None:
+                if not upgrade_chain or not mineru_pages:
+                    return
+                for target_tier in upgrade_chain:
+                    if target_tier == "basic":
+                        cand_pages = _select_basic_upgrade_pages(parsed, mineru_pages)
+                    else:
+                        cand_pages = _select_vlm_upgrade_pages(
+                            parsed,
+                            mineru_pages,
+                            precomputed_visual,
+                            max_pages=vlm_upgrade_max,
+                        )
+                    if not cand_pages:
+                        continue
+                    phase_name = (
+                        "table_upgrade_basic"
+                        if target_tier == "basic"
+                        else f"tier_upgrade_{target_tier}"
                     )
-                for p in result.pages:
-                    parsed[p["page"]] = p
+                    self._progress.set_phase(job_id, phase_name)
+
+                    def _call_upgrade(
+                        attempt: int,
+                        *,
+                        pages_to_run: list[int] = cand_pages,
+                        tier_to_run: str = target_tier,
+                    ) -> mineru.MineruParseResult:
+                        if prepared_source is not None and work_root is not None:
+                            return mineru.run_prepared_parse(
+                                source=prepared_source,
+                                hidden=prepared_hidden,
+                                frames={},
+                                pages=pages_to_run,
+                                tier=tier_to_run,
+                                work_dir=work_root / f"upgrade_{tier_to_run}_{attempt}",
+                                check_active=check_active,
+                                source_format="pdf",
+                                settings=settings,
+                            )
+                        return mineru.parse_document(
+                            pdf=file_path,
+                            frames={},
+                            pages=pages_to_run,
+                            tier=tier_to_run,
+                            directory=self.store.job_temp_dir(job_id, run_epoch),
+                            check_active=check_active,
+                            source_format="pdf",
+                            settings=settings,
+                        )
+
+                    try:
+                        try:
+                            up_res = _call_upgrade(1)
+                        except mineru.MineruParseError:
+                            if prepared_source is None or target_tier in mineru.VLM_TIERS:
+                                raise
+                            # 偶发跨任务切档显存/子进程抖动时，回收常驻 worker 重试一次。
+                            mineru.close_worker()
+                            up_res = _call_upgrade(2)
+                        _apply_runtime_info(up_res.runtime)
+                        accepted = 0
+                        for up_page in up_res.pages:
+                            pno = up_page["page"]
+                            prev_page = parsed.get(pno)
+                            if prev_page is None:
+                                continue
+                            rep, pix, _ = precomputed_visual.get(pno, (None, None, None))
+                            if _accept_upgraded_page(prev_page, up_page, target_tier, rep, pix):
+                                up_page["effective_tier"] = target_tier
+                                up_page["upgraded_from"] = prev_page.get("effective_tier") or backend["tier"]
+                                parsed[pno] = up_page
+                                accepted += 1
+                        if accepted:
+                            upgraded_by_tier[target_tier] = upgraded_by_tier.get(target_tier, 0) + accepted
+                            self._progress.mark_upgraded_pages(job_id, target_tier, accepted)
+                    except EpochMismatchError:
+                        raise
+                    except (mineru.MineruParseError, mineru.MineruUnavailableError) as exc:
+                        upgrade_warnings.append(f"{target_tier}_fallback:{exc}")
+                        break
+
+            if mineru_pages:
+                self._progress.set_phase(job_id, "mineru_extract")
+                can_overlap = (
+                    is_pdf
+                    and pdf is not None
+                    and mineru.parse_document is mineru._DEFAULT_PARSE_DOCUMENT
+                )
+                if can_overlap and pdf is not None:
+                    uncached_for_vis = [pno for pno in pages if pno not in units]
+                    with tempfile.TemporaryDirectory(
+                        dir=self.store.job_temp_dir(job_id, run_epoch)
+                    ) as ocr_work_str:
+                        ocr_work_root = Path(ocr_work_str)
+                        ocr_source, ocr_hidden = mineru.prepare_pdf_ocr_input(
+                            file_path, mineru_pages, ocr_work_root, check_active
+                        )
+                        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="veridiff-mineru") as ipc_pool:
+                            mineru_fut = ipc_pool.submit(
+                                mineru.run_prepared_parse,
+                                source=ocr_source,
+                                hidden=ocr_hidden,
+                                frames={},
+                                pages=mineru_pages,
+                                tier=backend["tier"],
+                                work_dir=ocr_work_root / "base",
+                                check_active=check_active,
+                                source_format="pdf",
+                                settings=settings,
+                            )
+                            try:
+                                if visual_required or upgrade_chain:
+                                    _precompute_pdf_visuals(uncached_for_vis)
+                                result = mineru_fut.result()
+                            except BaseException:
+                                mineru_fut.cancel()
+                                raise
+                        _apply_runtime_info(result.runtime)
+                        for p in result.pages:
+                            parsed[p["page"]] = p
+                        _run_upgrades(
+                            prepared_source=ocr_source,
+                            prepared_hidden=ocr_hidden,
+                            work_root=ocr_work_root,
+                        )
+                else:
+                    result = mineru.parse_document(
+                        pdf=file_path if is_paged else None,
+                        frames=frames,
+                        pages=mineru_pages,
+                        tier=backend["tier"],
+                        directory=self.store.job_temp_dir(job_id, run_epoch),
+                        check_active=check_active,
+                        source_format="pdf" if is_pdf else "ofd" if is_ofd else "image",
+                        settings=settings,
+                    )
+                    _apply_runtime_info(result.runtime)
+                    for p in result.pages:
+                        parsed[p["page"]] = p
+                    _run_upgrades(prepared_source=None, prepared_hidden={}, work_root=None)
+            elif is_pdf and pdf is not None and visual_required and len(units) != len(pages):
+                self._progress.set_phase(job_id, "visual_render")
+                _precompute_pdf_visuals([pno for pno in pages if pno not in units])
+
             if is_pdf:
                 cached_fast = sum(1 for g in units.values() if g.get("native_fast_path"))
                 doc.backend["native_fast_path_pages"] = fast_pages_count + cached_fast
                 doc.backend["mineru_pages"] = len(pages) - doc.backend["native_fast_path_pages"]
+                cached_up: dict[str, int] = {}
+                for g in units.values():
+                    eff_t = g.get("effective_tier")
+                    if eff_t and g.get("upgraded_from"):
+                        cached_up[eff_t] = cached_up.get(eff_t, 0) + 1
+                merged_up = dict(cached_up)
+                for t_name, cnt in upgraded_by_tier.items():
+                    merged_up[t_name] = merged_up.get(t_name, 0) + cnt
+                if merged_up:
+                    doc.backend["upgraded_pages_by_tier"] = merged_up
+                    doc.backend["table_upgraded_pages"] = sum(merged_up.values())
+                if upgrade_warnings:
+                    doc.backend["upgrade_warnings"] = upgrade_warnings
 
             for number in pages:
                 check_active()
@@ -434,6 +758,7 @@ class JobRunner:
                         doc, geom, pdf=pdf, ofd_audit=ofd_audit, pixels=frames.get(number),
                         domain_id=domain_id, blob_id=blob_id,
                         visual_required=visual_required, algorithm=algorithm,
+                        precomputed=precomputed_visual.get(number),
                     )
                     reason = geom["gap_reason"]
                     unit_id = self.writer.upsert_unit(
@@ -463,9 +788,10 @@ class JobRunner:
                             label: number,
                             "cache_hit": cached,
                             "engine": "pdfium_native" if units[number].get("native_fast_path") else "mineru",
-                            "tier": backend["tier"],
+                            "tier": units[number].get("effective_tier") or backend["tier"],
                         },
                     )
+                    self._progress.mark_unit_committed(job_id)
                     maybe_interrupt()
                 started = time.perf_counter()
 
@@ -1086,12 +1412,42 @@ class JobRunner:
                 job, domain_id, inputs = self._load_job_context(job_id)
                 if job["status"] != "RUNNING" or job["run_epoch"] != epoch:
                     return None
-                return self._run(job, domain_id, inputs, interrupt_after_units)
+                res_id = self._run(job, domain_id, inputs, interrupt_after_units)
+                if res_id is not None:
+                    self._progress.finish_job(job_id, "SUCCEEDED")
+                return res_id
             except EpochMismatchError:
+                self._progress.finish_job(job_id, "PAUSED")
                 return None
             except Exception as exc:  # noqa: BLE001 - 各格式适配器的异常必须在任务边界统一收尾。
                 self.writer.fail_job(job_id, epoch, exc)
+                self._progress.finish_job(job_id, "FAILED")
                 return None
+
+    def _estimate_total_units(self, inputs: list[dict[str, Any]]) -> int:
+        """毫秒级预统计任务总选定单元数（页/帧/工作表/幻灯片），驱动确定性进度条与 ETA。"""
+        total = 0
+        for inp in inputs:
+            if inp.get("role") == "exclude":
+                continue
+            fmt = str(inp.get("detected_format") or "").lower()
+            file_path = (self.store.data_root / str(inp["storage_relpath"])).resolve()
+            scope = json.loads(inp.get("scope_json") or "{}")
+            try:
+                if fmt == "pdf":
+                    with PdfAdapter(file_path) as adp:
+                        total += max(1, len(_parse_page_scope(scope, adp.page_count)))
+                elif fmt == "ofd":
+                    audit = inspect_ofd_audit(file_path)
+                    total += max(1, len(_parse_page_scope(scope, max(1, audit.page_count))))
+                elif fmt in {"tif", "tiff"}:
+                    imgs = load_image_frames(file_path)
+                    total += max(1, len(_parse_page_scope(scope, max(1, imgs.frame_count))))
+                else:
+                    total += 1
+            except Exception:  # noqa: BLE001 - 损坏文件或异常格式不阻断清点，交由提取阶段正常报缺口
+                total += 1
+        return max(1, total)
 
     def _run(
         self, job: dict[str, Any], domain_id: str, inputs: list[dict[str, Any]],
@@ -1107,8 +1463,29 @@ class JobRunner:
         committed_extract = self.writer.get_committed_work_scopes(job_id, "EXTRACT")
         interrupt_counter = [interrupt_after_units] if interrupt_after_units is not None else None
 
+        total_estimated_units = self._estimate_total_units(inputs)
+        self._progress.start_job(
+            job_id,
+            total_units=total_estimated_units,
+            total_inputs=len(inputs),
+            already_completed_units=len(committed_extract),
+        )
+        self.writer.append_job_event(
+            job_id=job_id,
+            run_epoch=run_epoch,
+            stage="INVENTORY",
+            event_type="INVENTORY_READY",
+            payload={"total_units": total_estimated_units, "total_inputs": len(inputs)},
+        )
+
         extracted: list[ExtractedInputDoc] = []
-        for inp in inputs:
+        for idx, inp in enumerate(inputs, start=1):
+            self._progress.set_input(
+                job_id,
+                input_index=idx,
+                input_name=str(inp.get("display_name") or inp.get("input_id")),
+                phase="extract",
+            )
             ex = self._extract_input(
                 job_id=job_id,
                 run_epoch=run_epoch,
@@ -1121,8 +1498,12 @@ class JobRunner:
                 interrupt_counter=interrupt_counter,
             )
             extracted.append(ex)
+            # 非 MinerU 格式（DOCX/XLSX/PPTX/TXT/纯视觉等）也在完成时同步更新进度计数。
+            committed_now = len(self.writer.get_committed_work_scopes(job_id, "EXTRACT"))
+            self._progress.mark_unit_committed(job_id, total_committed=committed_now)
 
         self.writer.advance_job(job_id, run_epoch, "MATCH")
+        self._progress.set_phase(job_id, "match", stage="MATCH")
         all_gaps = [gap for doc in extracted if doc.role != "exclude" for gap in doc.gaps]
         total_selected = sum(doc.selected_units for doc in extracted if doc.role != "exclude")
         pairs_payload: list[dict[str, Any]] = []
@@ -1361,10 +1742,24 @@ class JobRunner:
                 primary_backend["mineru_pages"] = sum(
                     int(b.get("mineru_pages") or 0) for b in backends
                 )
+            merged_up_tiers: dict[str, int] = {}
+            merged_warnings: list[str] = []
+            for b in backends:
+                for t_name, cnt in (b.get("upgraded_pages_by_tier") or {}).items():
+                    merged_up_tiers[t_name] = merged_up_tiers.get(t_name, 0) + int(cnt)
+                for warn in b.get("upgrade_warnings") or ():
+                    if warn not in merged_warnings:
+                        merged_warnings.append(str(warn))
+            if merged_up_tiers:
+                primary_backend["upgraded_pages_by_tier"] = merged_up_tiers
+                primary_backend["table_upgraded_pages"] = sum(merged_up_tiers.values())
+            if merged_warnings:
+                primary_backend["upgrade_warnings"] = merged_warnings
         else:
             primary_backend = {"ocr_engine": "none"}
 
         self.writer.advance_job(job_id, run_epoch, "FINALIZE")
+        self._progress.set_phase(job_id, "finalize", stage="FINALIZE")
         result_id = self.writer.freeze_result(
             job_id=job_id,
             project_id=str(job["project_id"]),

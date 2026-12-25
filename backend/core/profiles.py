@@ -51,6 +51,8 @@ class OcrProfileConfig(BaseModel):
     reuse: Literal["exact_input_only"] = "exact_input_only"
     verify_regions: bool = True
     native_fast_path: Literal["auto", "off"] = "auto"
+    smart_tier_upgrade: Literal["auto", "basic", "standard", "advanced", "off"] = "auto"
+    vlm_upgrade_max_pages: int = Field(default=12, ge=0, le=500)
 
 
 class MatchingProfileConfig(BaseModel):

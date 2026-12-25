@@ -609,6 +609,14 @@ def _serve_loop(runtime_info: dict) -> None:
         work_dir = Path(request["work_dir"])
         done_path = work_dir / "done.json"
         try:
+            _atomic_write_json(
+                work_dir / "progress.json",
+                {
+                    "phase": "mineru_parse",
+                    "tier": request.get("tier"),
+                    "page_count": len(request.get("pages") or []),
+                },
+            )
             output = _execute_request(request, work_dir)
             _atomic_write_json(work_dir / "result.json", output)
             _atomic_write_json(done_path, {"ok": True, "runtime": runtime_info})

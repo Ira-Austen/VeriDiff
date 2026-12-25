@@ -312,6 +312,12 @@ watch(matrixLens, (lens) => {
                   : "CPU"
               }}
             </template>
+            <template v-if="(summary.actual_backend.native_fast_path_pages || 0) > 0">
+              · 快通 {{ summary.actual_backend.native_fast_path_pages }} 页
+            </template>
+            <template v-if="(summary.actual_backend.table_upgraded_pages || 0) > 0">
+              · 升档 {{ summary.actual_backend.table_upgraded_pages }} 页
+            </template>
           </span>
           <span
             v-if="summary.visual_index_stats && summary.visual_index_stats.indexed_pages > 0"
