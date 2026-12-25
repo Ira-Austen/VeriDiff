@@ -44,6 +44,7 @@ const statusNote = ref<string | null>(null);
 const dragTarget = ref<string | null>(null);
 const mineruTier = ref<MineruTier>("auto");
 const smartTierUpgrade = ref<SmartTierUpgradeMode>("auto");
+const excludePhrasesRaw = ref("");
 
 const availableMineruTiers = computed(() => {
   const tiers = props.capabilities?.mineru?.available_tiers;
@@ -82,8 +83,26 @@ const allChannelOptions = [
 
 const refFiles = computed(() => props.files.filter((f) => f.role === "reference"));
 const targetFiles = computed(() => props.files.filter((f) => f.role === "target"));
+const excludeFiles = computed(() => props.files.filter((f) => f.role === "exclude"));
 const oldFolderFiles = computed(() => props.files.filter((f) => f.folder_group === "old"));
 const newFolderFiles = computed(() => props.files.filter((f) => f.folder_group === "new"));
+
+const parsedExcludePhrases = computed(() =>
+  excludePhrasesRaw.value
+    .split(/[\n;；]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+);
+
+const excludeHint = computed(() => {
+  if (profileId.value === "bidding") {
+    return "可上传本项目招标文件或评分表模板，自动扣除公共条款";
+  }
+  if (profileId.value === "academic_report") {
+    return "可上传题目、实验指导书或论文模板，仅比对作答正文";
+  }
+  return "可上传公共基准文档或范本，比对时自动扣除重合部分";
+});
 
 const slotA = computed(() => refFiles.value[0] || null);
 const slotB = computed(() => targetFiles.value[0] || null);
@@ -352,7 +371,21 @@ async function launchJob() {
     if (smartTierUpgrade.value !== "auto") {
       ocrOverrides.smart_tier_upgrade = smartTierUpgrade.value;
     }
-    const overrides = Object.keys(ocrOverrides).length ? { ocr: ocrOverrides } : undefined;
+    const overridesObj: Record<string, unknown> = {};
+    if (Object.keys(ocrOverrides).length) {
+      overridesObj.ocr = ocrOverrides;
+    }
+    const isSimMode =
+      compareMode.value === "all_to_all" ||
+      compareMode.value === "one_to_many" ||
+      compareMode.value === "corpus_search";
+    if (isSimMode && (excludeFiles.value.length > 0 || parsedExcludePhrases.value.length > 0)) {
+      overridesObj.matching = { template_exclusion: true };
+      if (parsedExcludePhrases.value.length > 0) {
+        overridesObj.exclude_phrases = parsedExcludePhrases.value;
+      }
+    }
+    const overrides = Object.keys(overridesObj).length ? overridesObj : undefined;
     const accepted = await api.createJob(pid, {
       compare_mode: compareMode.value,
       profile_id: profileId.value,
@@ -672,8 +705,8 @@ async function launchJob() {
               @change="(e) => onInputChange(e, 'target', null, false)"
             />
           </label>
-          <label class="btn sm ghost">
-            <span>添加排除模板</span>
+          <label class="btn sm ghost" :title="excludeHint">
+            <span>添加排除基准{{ excludeFiles.length ? ` (${excludeFiles.length})` : "" }}</span>
             <input
               id="batch-upload-exclude"
               name="batch_upload_exclude"
@@ -684,6 +717,23 @@ async function launchJob() {
             />
           </label>
         </div>
+        <div class="muted" style="font-size: 12px; margin-top: 8px">
+          {{ excludeHint }}
+        </div>
+      </div>
+
+      <div class="row" style="margin-top: 10px; gap: 8px; align-items: center">
+        <label class="muted" for="exclude-phrases-input" style="font-size: 12px; white-space: nowrap">
+          自定义排除短语（可选）
+        </label>
+        <input
+          id="exclude-phrases-input"
+          v-model="excludePhrasesRaw"
+          type="text"
+          class="input"
+          style="flex: 1; min-height: 30px; font-size: 12.5px"
+          placeholder="多个短语用分号分隔，如：保密声明；版权所有，未经许可不得转载"
+        />
       </div>
     </section>
 

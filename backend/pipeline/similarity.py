@@ -205,6 +205,97 @@ def winnow_fingerprints(
     return selected
 
 
+_TEMPLATE_PUNCT_TABLE = str.maketrans(
+    {
+        "：": ":",
+        "，": ",",
+        "；": ";",
+        "（": "(",
+        "）": ")",
+        "？": "?",
+        "！": "!",
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "【": "[",
+        "】": "]",
+    }
+)
+_BRIDGE_FORBIDDEN_CHARS = frozenset("0123456789０１２３４５６７８９¥￥$%‰元万亿角分.+-_＿□☐○◯")
+_TEMPLATE_MAX_SEED_POSITIONS = 48
+_TEMPLATE_BRIDGE_RECOVERY = 6
+_TEMPLATE_BRIDGE_MIN_PREFIX = 8
+_TEMPLATE_BRIDGE_MAX_EDITS = 8
+
+
+def _normalize_template_text(text: str) -> tuple[str, list[int]]:
+    """忽略排版空白并统一成对中英文标点宽度/引号，保留字符语义与数字边界。"""
+    return layout_text_with_offsets(text.translate(_TEMPLATE_PUNCT_TABLE))
+
+
+def _is_bridge_forbidden(ch: str) -> bool:
+    return ch in _BRIDGE_FORBIDDEN_CHARS or ch.isdigit()
+
+
+def _extend_template_match(
+    text: str,
+    tmpl: str,
+    start_i: int,
+    start_j: int,
+    seed_len: int,
+    *,
+    allow_ocr_bridge: bool = True,
+) -> int:
+    """从种子锚点向前延伸模板匹配，可选容忍长模板中的单字 OCR 噪声（绝不跨越数字/金额/填空符）。"""
+    n_text = len(text)
+    n_tmpl = len(tmpl)
+    ti = start_i + seed_len
+    tj = start_j + seed_len
+    exact_matched = seed_len
+    run_since_edit = seed_len
+    edits = 0
+
+    while ti < n_text and tj < n_tmpl:
+        if text[ti] == tmpl[tj]:
+            ti += 1
+            tj += 1
+            exact_matched += 1
+            run_since_edit += 1
+            continue
+        if (
+            not allow_ocr_bridge
+            or run_since_edit < _TEMPLATE_BRIDGE_MIN_PREFIX
+            or edits >= _TEMPLATE_BRIDGE_MAX_EDITS
+            or (edits + 1) * 20 > exact_matched + _TEMPLATE_BRIDGE_RECOVERY
+            or _is_bridge_forbidden(text[ti])
+            or _is_bridge_forbidden(tmpl[tj])
+        ):
+            break
+        rec = _TEMPLATE_BRIDGE_RECOVERY
+        # 优先尝试单字替换 (1, 1)，再尝试单字多认 (1, 0) 与漏认 (0, 1)，且要求后接连续 6 字完全一致
+        bridged = False
+        for dt, dj in ((1, 1), (1, 0), (0, 1)):
+            ni = ti + dt
+            nj = tj + dj
+            if (
+                ni + rec <= n_text
+                and nj + rec <= n_tmpl
+                and text[ni : ni + rec] == tmpl[nj : nj + rec]
+            ):
+                ti = ni + rec
+                tj = nj + rec
+                exact_matched += rec
+                run_since_edit = rec
+                edits += 1
+                bridged = True
+                break
+        if not bridged:
+            break
+
+    return ti - start_i
+
+
 def find_template_excluded_intervals(
     text: str,
     *,
@@ -212,13 +303,13 @@ def find_template_excluded_intervals(
     exclude_phrases: list[str] | None = None,
     min_template_span: int = 12,
 ) -> list[Interval]:
-    """忽略排版空白和冒号宽度，其他字符仍要求一致。所有区间指向原文。"""
+    """忽略排版空白与标点全半角/引号宽度；模板文档额外容忍非数字/非填空处的单字 OCR 噪声。所有区间指向原文。"""
     if not text or not (template_texts or exclude_phrases):
         return []
-    text, offsets = layout_text_with_offsets(text.replace("：", ":"))
+    text, offsets = _normalize_template_text(text)
     excluded: list[Interval] = []
     for phrase in exclude_phrases or []:
-        p, _ = layout_text_with_offsets(phrase.replace("：", ":"))
+        p, _ = _normalize_template_text(phrase)
         if not p:
             continue
         start = 0
@@ -229,15 +320,15 @@ def find_template_excluded_intervals(
             excluded.append((pos, pos + len(p)))
             start = pos + 1
 
-    # For full template documents, find exact shared substrings >= min_template_span via anchor seeds
-    for tmpl in template_texts or []:
-        tmpl, _ = layout_text_with_offsets(tmpl.replace("：", ":"))
+    # For full template documents, find shared spans >= min_template_span via anchor seeds
+    for raw_tmpl in template_texts or []:
+        tmpl, _ = _normalize_template_text(raw_tmpl)
         if len(tmpl) < min_template_span or len(text) < min_template_span:
             continue
         seed_len = min(min_template_span, 10)
         seed_index: dict[str, list[int]] = {}
-        for i in range(len(tmpl) - seed_len + 1):
-            seed_index.setdefault(tmpl[i : i + seed_len], []).append(i)
+        for idx in range(len(tmpl) - seed_len + 1):
+            seed_index.setdefault(tmpl[idx : idx + seed_len], []).append(idx)
 
         i = 0
         while i <= len(text) - seed_len:
@@ -246,16 +337,20 @@ def find_template_excluded_intervals(
             if not positions:
                 i += 1
                 continue
+            if len(positions) > _TEMPLATE_MAX_SEED_POSITIONS:
+                step_n = len(positions)
+                cand_positions = [
+                    positions[(k * step_n) // _TEMPLATE_MAX_SEED_POSITIONS]
+                    for k in range(_TEMPLATE_MAX_SEED_POSITIONS)
+                ]
+            else:
+                cand_positions = positions
             best_len = 0
-            for tpos in positions:
-                length = seed_len
-                while (
-                    i + length < len(text)
-                    and tpos + length < len(tmpl)
-                    and text[i + length] == tmpl[tpos + length]
-                ):
-                    length += 1
-                best_len = max(best_len, length)
+            for tpos in cand_positions:
+                best_len = max(
+                    best_len,
+                    _extend_template_match(text, tmpl, i, tpos, seed_len, allow_ocr_bridge=True),
+                )
             if best_len >= min_template_span:
                 excluded.append((i, i + best_len))
                 i += best_len

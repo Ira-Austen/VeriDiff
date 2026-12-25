@@ -37,6 +37,11 @@ from backend.pipeline.diff import (
     diff_stitched_documents,
 )
 from backend.pipeline.fields import CriticalField, extract_critical_fields
+from backend.pipeline.metadata import (
+    DocumentMetadataRecord,
+    analyze_metadata_clues,
+    extract_document_metadata,
+)
 from backend.pipeline.metrics import determine_outcome_and_coverage, subtract_intervals
 from backend.pipeline.similarity import SimilarityDocInput, run_similarity_analysis
 from backend.pipeline.table_compare import (
@@ -76,6 +81,7 @@ class ExtractedInputDoc:
     table_sheets: list[TableSheetGrid] = field(default_factory=list)
     gaps: list[dict[str, Any]] = field(default_factory=list)
     backend: dict[str, Any] = field(default_factory=dict)
+    doc_metadata: dict[str, str] = field(default_factory=dict)
 
     @cached_property
     def critical_fields(self) -> list[CriticalField]:
@@ -1478,6 +1484,10 @@ class JobRunner:
             payload={"total_units": total_estimated_units, "total_inputs": len(inputs)},
         )
 
+        metadata_enabled = bool(
+            "metadata" in required_channels
+            or (config.get("optional") or {}).get("metadata", False)
+        )
         extracted: list[ExtractedInputDoc] = []
         for idx, inp in enumerate(inputs, start=1):
             self._progress.set_input(
@@ -1497,6 +1507,9 @@ class JobRunner:
                 committed_scopes=committed_extract,
                 interrupt_counter=interrupt_counter,
             )
+            if metadata_enabled and ex.role != "exclude":
+                file_path = (self.store.data_root / str(inp["storage_relpath"])).resolve()
+                ex.doc_metadata = extract_document_metadata(file_path, ex.detected_format)
             extracted.append(ex)
             # 非 MinerU 格式（DOCX/XLSX/PPTX/TXT/纯视觉等）也在完成时同步更新进度计数。
             committed_now = len(self.writer.get_committed_work_scopes(job_id, "EXTRACT"))
@@ -1507,10 +1520,30 @@ class JobRunner:
         all_gaps = [gap for doc in extracted if doc.role != "exclude" for gap in doc.gaps]
         total_selected = sum(doc.selected_units for doc in extracted if doc.role != "exclude")
         pairs_payload: list[dict[str, Any]] = []
+        meta_records = [
+            DocumentMetadataRecord(
+                input_id=doc.input_id,
+                role=doc.role,
+                detected_format=doc.detected_format,
+                metadata=doc.doc_metadata,
+            )
+            for doc in extracted
+            if doc.role != "exclude"
+        ]
+        input_metadata_map = {
+            rec.input_id: rec.metadata for rec in meta_records if rec.metadata
+        }
+        metadata_clues = (
+            analyze_metadata_clues(meta_records, compare_mode=compare_mode)
+            if metadata_enabled
+            else []
+        )
         summary_payload: dict[str, Any] = {
             "compare_mode": compare_mode,
             "unpaired_old": [], "unpaired_new": [], "pending_pairings": [],
-            "metadata_clues": [], "shared_groups": [],
+            "metadata_clues": metadata_clues,
+            "input_metadata": input_metadata_map,
+            "shared_groups": [],
         }
         matching_cfg = config.get("matching") or {}
         job_mode = "diff" if compare_mode in ("pair_diff", "folder_pair_diff") else "similarity"
@@ -1649,6 +1682,9 @@ class JobRunner:
                     summary_payload["retrieval_strategy"] = f"mih_{vis_stats.strategy}"
 
             if not pruned_pure_visual:
+                has_explicit_exclusion = any(doc.role == "exclude" for doc in extracted) or bool(
+                    config.get("exclude_phrases")
+                )
                 sim_res = run_similarity_analysis(
                     [SimilarityDocInput(
                         doc_id=doc.input_id, role=doc.role,
@@ -1659,7 +1695,9 @@ class JobRunner:
                     ) for doc in extracted],
                     compare_mode="one_to_many" if compare_mode == "corpus_search" else compare_mode,
                     exclude_phrases=config.get("exclude_phrases") or [],
-                    template_exclusion=matching_cfg.get("template_exclusion", True),
+                    template_exclusion=bool(
+                        matching_cfg.get("template_exclusion", True) or has_explicit_exclusion
+                    ),
                     min_match_chars=matching_cfg.get("min_match_chars", 25),
                 )
                 summary_payload["shared_groups"] = [
@@ -1695,6 +1733,8 @@ class JobRunner:
                         "before_deduction": pr.metrics_before_deduction.to_dict(),
                         "template_excluded_a": pr.template_excluded_a,
                         "template_excluded_b": pr.template_excluded_b,
+                        "template_excluded_chars_a": sum(e - s for s, e in pr.template_excluded_a),
+                        "template_excluded_chars_b": sum(e - s for s, e in pr.template_excluded_b),
                         "truncated_postings": pr.truncated_postings,
                     }
                     # Use pre-recalled MIH page pairs when large multi-page docs; small 1-page batches keep exact matrix scores

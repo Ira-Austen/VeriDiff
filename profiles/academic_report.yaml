@@ -27,4 +27,4 @@ optional:
   semantic: false
   deep_table: false
   layout: false
-  metadata: false
+  metadata: true

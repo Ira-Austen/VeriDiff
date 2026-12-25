@@ -245,6 +245,7 @@ def _hide_metadata(snapshot: dict[str, Any], input_label_map: dict[str, str]) ->
     """清除目录路径及缺口详情中的文件名，保留未核数量与来源单元。"""
     summary = snapshot["summary"]
     summary["metadata_clues"] = []
+    summary["input_metadata"] = {}
     for name in ("pending_pairings", "unpaired_old", "unpaired_new"):
         for entry in summary.get(name, []):
             for key in ("original_relpath", "display_name", "old_relpath", "new_relpath"):

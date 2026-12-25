@@ -1667,6 +1667,7 @@ def create_v1_router(
                 "unpaired_new": summary.get("unpaired_new", []),
                 "pending_pairings": summary.get("pending_pairings", []),
                 "metadata_clues": summary.get("metadata_clues", []),
+                "input_metadata": summary.get("input_metadata", {}),
                 "shared_groups": summary.get("shared_groups", []),
                 "retrieval_strategy": summary.get("retrieval_strategy"),
                 "visual_index_stats": summary.get("visual_index_stats"),

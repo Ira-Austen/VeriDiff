@@ -335,6 +335,17 @@ export interface VisualClusterItem {
   input_ids: string[];
 }
 
+export interface MetadataClueItem {
+  clue_type: string;
+  label: string;
+  field: string;
+  value: string;
+  confidence: "high" | "medium" | "low" | string;
+  doc_ids: string[];
+  count: number;
+  explanation: string;
+}
+
 export interface ResultSummary {
   actual_backend?: {
     ocr_engine?: string;
@@ -369,7 +380,8 @@ export interface ResultSummary {
   unpaired_old: UnpairedFileEntry[];
   unpaired_new: UnpairedFileEntry[];
   pending_pairings: PairingEntry[];
-  metadata_clues: Record<string, unknown>[];
+  metadata_clues: MetadataClueItem[];
+  input_metadata?: Record<string, Record<string, string>>;
   shared_groups: SharedGroupItem[];
   inputs?: Record<string, ResultInputInfo>;
 }
@@ -477,6 +489,9 @@ export interface MatrixPairItem {
     visual_summary?: VisualSummaryMetrics;
     table_summary?: TableSummaryMetrics;
     after_deduction?: Record<string, number>;
+    before_deduction?: Record<string, number>;
+    template_excluded_chars_a?: number;
+    template_excluded_chars_b?: number;
     unique_events?: Record<string, number>;
   };
   gaps: GapItem[];

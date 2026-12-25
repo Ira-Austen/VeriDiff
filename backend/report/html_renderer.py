@@ -636,6 +636,7 @@ def render_offline_html_report(snapshot: dict[str, Any]) -> bytes:
 <main>
   <section id="kpi-section" class="kpi-grid"></section>
   <section id="gaps-section" class="card"></section>
+  <section id="metadata-clues-section" class="card" style="display:none"></section>
   <section id="clusters-section" class="card" style="display:none"></section>
 
   <div class="toolbar no-print" id="filter-toolbar">
@@ -931,6 +932,54 @@ def render_offline_html_report(snapshot: dict[str, Any]) -> bytes:
       }}
       gapsEl.appendChild(ful);
     }}
+  }}
+
+  // 3.5 Document Provenance / Metadata Clues
+  var metaClues = (sumObj.metadata_clues) || [];
+  if (metaClues.length > 0) {{
+    var mSec = document.getElementById("metadata-clues-section");
+    mSec.style.display = "block";
+    var mTitle = el("h2", "section-title");
+    mTitle.appendChild(el("span", "", "文档属性与同源线索"));
+    mTitle.appendChild(pill(metaClues.length + " 项", "mod"));
+    mSec.appendChild(mTitle);
+    var mWrap = el("div", "table-wrap");
+    var mTbl = el("table");
+    var mHead = el("thead");
+    var mHr = el("tr");
+    var mCols = ["显著度", "线索类型", "一致属性值", "涉及文档", "说明"];
+    for (var mci = 0; mci < mCols.length; mci += 1) mHr.appendChild(el("th", "", mCols[mci]));
+    mHead.appendChild(mHr);
+    mTbl.appendChild(mHead);
+    var mBody = el("tbody");
+    var inpLabels = {{}};
+    for (var ipi = 0; ipi < (data.pairs || []).length; ipi += 1) {{
+      var pp = data.pairs[ipi];
+      if (pp.input_a_id && pp.side_a_label) inpLabels[pp.input_a_id] = pp.side_a_label;
+      if (pp.input_b_id && pp.side_b_label) inpLabels[pp.input_b_id] = pp.side_b_label;
+    }}
+    for (var mi = 0; mi < metaClues.length; mi += 1) {{
+      var clue = metaClues[mi];
+      var mtr = el("tr");
+      var confCls = clue.confidence === "high" ? "del" : (clue.confidence === "medium" ? "mod" : "");
+      var confTxt = clue.confidence === "high" ? "高显著" : (clue.confidence === "medium" ? "中参考" : "提示");
+      var ctd = el("td");
+      ctd.appendChild(pill(confTxt, confCls));
+      mtr.appendChild(ctd);
+      mtr.appendChild(el("td", "", clue.label || clue.clue_type || ""));
+      mtr.appendChild(el("td", "mono", clue.value || ""));
+      var dtd = el("td");
+      var dIds = clue.doc_ids || [];
+      for (var di = 0; di < dIds.length; di += 1) {{
+        dtd.appendChild(pill(inpLabels[dIds[di]] || dIds[di], ""));
+      }}
+      mtr.appendChild(dtd);
+      mtr.appendChild(el("td", "", clue.explanation || ""));
+      mBody.appendChild(mtr);
+    }}
+    mTbl.appendChild(mBody);
+    mWrap.appendChild(mTbl);
+    mSec.appendChild(mWrap);
   }}
 
   // 4. Visual Clusters (Lazy-mounted on expand)
@@ -1239,7 +1288,21 @@ def render_offline_html_report(snapshot: dict[str, Any]) -> bytes:
     metaStrip.appendChild(pill("覆盖：" + pair.fully_checked_units + "/" + pair.selected_units, pair.coverage === "COMPLETE" ? "add" : "gap"));
     if (m.after_deduction && typeof m.after_deduction.coverage_a === "number") {{
       var simMax = Math.max(m.after_deduction.coverage_a, m.after_deduction.coverage_b || 0);
-      metaStrip.appendChild(pill("文本净重复率 " + (simMax * 100).toFixed(1) + "%", "accent"));
+      var beforeMax = (m.before_deduction && typeof m.before_deduction.coverage_a === "number")
+        ? Math.max(m.before_deduction.coverage_a, m.before_deduction.coverage_b || 0)
+        : simMax;
+      var exclChars = (m.template_excluded_chars_a || 0) + (m.template_excluded_chars_b || 0);
+      if (exclChars > 0 || Math.abs(beforeMax - simMax) >= 0.001) {{
+        metaStrip.appendChild(
+          pill(
+            "扣除前 " + (beforeMax * 100).toFixed(1) + "% → 净重复 " + (simMax * 100).toFixed(1) + "%" +
+            (exclChars > 0 ? "（已扣基准 " + exclChars + " 字）" : ""),
+            "accent"
+          )
+        );
+      }} else {{
+        metaStrip.appendChild(pill("文本净重复率 " + (simMax * 100).toFixed(1) + "%", "accent"));
+      }}
     }}
     if (m.visual_summary && typeof m.visual_summary.max_similarity === "number") {{
       metaStrip.appendChild(pill("视觉最高相似 " + (m.visual_summary.max_similarity * 100).toFixed(1) + "%", "accent"));

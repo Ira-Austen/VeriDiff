@@ -123,12 +123,38 @@ function resolveInputName(inputId?: string | null, fallback?: string): string {
   return inputId;
 }
 
-function pairSimilarityScore(p: MatrixPairItem): number {
+function pairTextAfterScore(p: MatrixPairItem): number {
   const after = p.metrics?.after_deduction;
-  const textMax =
-    after && typeof after.coverage_a === "number" && typeof after.coverage_b === "number"
-      ? Math.max(after.coverage_a, after.coverage_b)
-      : 0;
+  return after && typeof after.coverage_a === "number" && typeof after.coverage_b === "number"
+    ? Math.max(after.coverage_a, after.coverage_b)
+    : 0;
+}
+
+function pairTextBeforeScore(p: MatrixPairItem): number {
+  const before = p.metrics?.before_deduction;
+  return before && typeof before.coverage_a === "number" && typeof before.coverage_b === "number"
+    ? Math.max(before.coverage_a, before.coverage_b)
+    : pairTextAfterScore(p);
+}
+
+function pairExcludedChars(p: MatrixPairItem): number {
+  const a = typeof p.metrics?.template_excluded_chars_a === "number" ? p.metrics.template_excluded_chars_a : 0;
+  const b = typeof p.metrics?.template_excluded_chars_b === "number" ? p.metrics.template_excluded_chars_b : 0;
+  return a + b;
+}
+
+function hasDeductionEffect(p: MatrixPairItem): boolean {
+  return pairExcludedChars(p) > 0 || Math.abs(pairTextBeforeScore(p) - pairTextAfterScore(p)) >= 0.001;
+}
+
+function confidenceMeta(conf: string): { cls: string; label: string } {
+  if (conf === "high") return { cls: "del", label: "高显著" };
+  if (conf === "medium") return { cls: "mod", label: "中参考" };
+  return { cls: "neutral", label: "提示" };
+}
+
+function pairSimilarityScore(p: MatrixPairItem): number {
+  const textMax = pairTextAfterScore(p);
   const visMax = p.metrics?.visual_summary?.max_similarity ?? 0;
   return Math.max(textMax, visMax);
 }
@@ -474,6 +500,49 @@ watch(matrixLens, (lens) => {
       </template>
     </section>
 
+    <!-- Document Provenance / Metadata Clues -->
+    <section v-if="summary.metadata_clues && summary.metadata_clues.length" class="surface">
+      <div class="section-head">
+        <h2 class="section-title">
+          <span>文档属性与同源线索</span>
+          <span class="pill mod tabular">{{ summary.metadata_clues.length }} 项</span>
+        </h2>
+        <span class="muted">基于文件内置元数据自动核验（辅助参考，不替代正文证据）</span>
+      </div>
+      <div style="overflow-x: auto">
+        <table class="apple-table">
+          <thead>
+            <tr>
+              <th>显著度</th>
+              <th>线索类型</th>
+              <th>一致属性值</th>
+              <th>涉及文档</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(clue, ci) in summary.metadata_clues" :key="ci">
+              <td>
+                <span class="pill" :class="confidenceMeta(clue.confidence).cls">
+                  {{ confidenceMeta(clue.confidence).label }}
+                </span>
+              </td>
+              <td style="font-weight: 500">{{ clue.label }}</td>
+              <td class="mono">{{ clue.value }}</td>
+              <td>
+                <div class="row" style="gap: 4px">
+                  <span v-for="id in clue.doc_ids" :key="id" class="pill neutral">
+                    {{ resolveInputName(id) }}
+                  </span>
+                </div>
+              </td>
+              <td class="secondary-text">{{ clue.explanation }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Shared Abnormal Cluster Groups (NvN) -->
     <section v-if="summary.shared_groups.length" class="surface">
       <div class="section-head">
@@ -610,6 +679,17 @@ watch(matrixLens, (lens) => {
                     <span class="tabular" style="font-weight: 600; min-width: 48px">
                       {{ (pairSimilarityScore(p) * 100).toFixed(1) }}%
                     </span>
+                  </div>
+                  <div
+                    v-if="hasDeductionEffect(p)"
+                    class="muted tabular"
+                    style="font-size: 11px; margin-top: 3px"
+                  >
+                    扣除前 {{ (pairTextBeforeScore(p) * 100).toFixed(1) }}% → 净重合
+                    {{ (pairTextAfterScore(p) * 100).toFixed(1) }}%
+                    <template v-if="pairExcludedChars(p) > 0">
+                      · 已扣基准 {{ pairExcludedChars(p) }} 字
+                    </template>
                   </div>
                 </template>
                 <template v-else>
