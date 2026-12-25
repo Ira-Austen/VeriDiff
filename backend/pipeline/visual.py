@@ -29,7 +29,7 @@ def _get_dct_matrix() -> np.ndarray:
     global _DCT_64_TO_16
     if _DCT_64_TO_16 is None:
         scale = math.sqrt(2.0 / 64.0)
-        mat = np.zeros((16, 64), dtype=np.float32)
+        mat = np.zeros((16, 64), dtype=np.float64)
         for i in range(16):
             for j in range(64):
                 mat[i, j] = scale * math.cos((math.pi / 64.0) * (i + 1) * (j + 0.5))
@@ -112,8 +112,10 @@ def _pdq_quality_from_64x64(buf64: np.ndarray) -> int:
 def _dct64_to_16_hash(buf64: np.ndarray) -> np.ndarray:
     """Compute 256-bit uint8 (0/1) vector from 64x64 luma buffer."""
     dct = _get_dct_matrix()
-    coeff = (dct @ buf64) @ dct.T  # 16 x 16
+    coeff = (dct @ buf64.astype(np.float64, copy=False)) @ dct.T  # 16 x 16
     flat = coeff.reshape(256)
+    # 规则纯色几何图形会有大量数学上严格为 0 的 DCT 系数，不同 CPU/BLAS 浮点舍入噪声可能翻转多位。
+    flat = np.where(np.abs(flat) < 1e-4, 0.0, flat)
     med = float(np.median(flat))
     bits = (flat > med).astype(np.uint8)
     return bits

@@ -247,3 +247,20 @@ def test_blank_and_zero_quality_pages_never_explode_false_visual_candidates() ->
     pairs, stats = idx.find_all_to_all_pairs(doc_order=doc_order)
     assert pairs == {}
     assert stats.candidate_page_pairs == 0
+
+
+def test_regular_geometric_shape_pdq_dihedral_is_rotation_exact() -> None:
+    """规则纯色几何图形的 8 向 PDQ 哈希不应因浮点近零系数噪声在不同架构下漂移。"""
+    from backend.pipeline.visual import compute_pdq, match_pdq_dihedral
+
+    im = Image.new("RGB", (256, 200), "white")
+    im.paste("navy", (30, 20, 110, 130))
+    base = compute_pdq(np.asarray(im))
+    for transform in (
+        Image.Transpose.ROTATE_90,
+        Image.Transpose.ROTATE_180,
+        Image.Transpose.ROTATE_270,
+        Image.Transpose.FLIP_LEFT_RIGHT,
+    ):
+        dm = match_pdq_dihedral(np.asarray(im.transpose(transform)), base.bits)
+        assert dm.min_distance == 0
