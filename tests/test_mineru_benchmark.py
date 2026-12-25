@@ -81,7 +81,7 @@ def test_field_source_checks_original_cell_and_uncertain_page():
 def test_benchmark_checkpoint_and_redaction(tmp_path, monkeypatch):
     calls = []
     sample = tmp_path / "sensitive-name.pdf"
-    sample.write_bytes(_pdf("private-123456", "second"))
+    sample.write_bytes(_pdf("private-123456元", "second"))
     runtime = {"worker_sha256": "unit-test"}
     key = {
         "sample": "S01",
@@ -104,7 +104,7 @@ def test_benchmark_checkpoint_and_redaction(tmp_path, monkeypatch):
             "path": [],
             "continues_prev": False,
             "bbox": [0, 0, 1, 1],
-            "text": "private-123456",
+            "text": "private-123456元",
         }
         return bench.mineru.MineruParseResult(
             pages=[{"page": 1, "blocks": [block]}, {"page": 2, "blocks": []}],
